@@ -20,3 +20,4 @@ coverage/
 
 # Python caches
 __pycache__/
+samples/rules-check.zip
