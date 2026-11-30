@@ -99,8 +99,9 @@ function App() {
     useState<AgentResult | null>(null);
   const [selectedFindingIndex, setSelectedFindingIndex] = useState(0);
   const [proposing, setProposing] = useState(false);
-  const [fixProposal, setFixProposal] = useState<FixProposal | null>(null);
+  const [fixProposals, setFixProposals] = useState<FixProposal[]>([]);
   const [copyStatus, setCopyStatus] = useState("");
+  const [copiedPath, setCopiedPath] = useState("");
 
   const busy = scanning || investigating || agentRunning || proposing;
 
@@ -109,8 +110,9 @@ function App() {
     setResult(null);
     setInvestigation(null);
     setAgentResult(null);
-    setFixProposal(null);
+    setFixProposals([]);
     setCopyStatus("");
+    setCopiedPath("");
     setSelectedFindingIndex(0);
   }
 
@@ -308,8 +310,9 @@ function App() {
   async function proposeFix() {
     if (!result?.findings.length || busy) return;
     setProposing(true);
-    setFixProposal(null);
+    setFixProposals([]);
     setCopyStatus("");
+    setCopiedPath("");
     setError("");
     const request = projectRequest();
     try {
@@ -319,21 +322,24 @@ function App() {
       );
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Fix proposal failed.");
-      const proposal = data.proposal;
-      if (!proposal || typeof proposal.path !== "string" ||
-          typeof proposal.original !== "string" ||
-          typeof proposal.replacement !== "string" ||
-          typeof proposal.diff !== "string" ||
-          typeof proposal.vulnerability !== "string" ||
-          typeof proposal.explanation !== "string" ||
-          typeof proposal.sideEffects !== "string" ||
-          typeof proposal.verification !== "string" ||
-          typeof proposal.limitations !== "string" ||
-          proposal.path !== result.findings[selectedFindingIndex]?.file ||
-          !proposal.diff.startsWith(`--- a/${proposal.path}\n+++ b/${proposal.path}\n`)) {
+      const proposals = data.proposals;
+      if (!Array.isArray(proposals) || proposals.length < 1 || proposals.length > 3 ||
+          !proposals.some((item) => item?.path === result.findings[selectedFindingIndex]?.file) ||
+          new Set(proposals.map((item) => item?.path)).size !== proposals.length ||
+          proposals.some((proposal) => !proposal || typeof proposal.path !== "string" ||
+            !Number.isInteger(proposal.startLine) || !Number.isInteger(proposal.endLine) ||
+            typeof proposal.original !== "string" ||
+            typeof proposal.replacement !== "string" ||
+            typeof proposal.diff !== "string" ||
+            typeof proposal.vulnerability !== "string" ||
+            typeof proposal.explanation !== "string" ||
+            typeof proposal.sideEffects !== "string" ||
+            typeof proposal.verification !== "string" ||
+            typeof proposal.limitations !== "string" ||
+            !proposal.diff.startsWith(`--- a/${proposal.path}\n+++ b/${proposal.path}\n`))) {
         throw new Error("The fix proposal response was invalid.");
       }
-      setFixProposal(proposal as FixProposal);
+      setFixProposals(proposals as FixProposal[]);
       if (data.investigation?.status === "complete" &&
           Array.isArray(data.investigation.steps)) {
         setAgentResult({
@@ -349,12 +355,13 @@ function App() {
     }
   }
 
-  async function copyPatch() {
-    if (!fixProposal) return;
+  async function copyPatch(proposal: FixProposal) {
     try {
-      await navigator.clipboard.writeText(fixProposal.diff);
+      await navigator.clipboard.writeText(proposal.diff);
+      setCopiedPath(proposal.path);
       setCopyStatus("Patch copied to clipboard.");
     } catch {
+      setCopiedPath(proposal.path);
       setCopyStatus("Clipboard access failed. Select and copy the diff below.");
     }
   }
@@ -569,8 +576,9 @@ function App() {
                   setSelectedFindingIndex(Number(event.target.value));
                   setInvestigation(null);
                   setAgentResult(null);
-                  setFixProposal(null);
+                  setFixProposals([]);
                   setCopyStatus("");
+                  setCopiedPath("");
                   setError("");
                 }}>
                 {result.findings.map((finding, index) => (
@@ -801,8 +809,8 @@ function App() {
             </div>
           )}
 
-          {fixProposal && (
-            <section className="ai-report fix-proposal" aria-label="Proposed Security Fix">
+          {fixProposals.map((fixProposal) => (
+            <section className="ai-report fix-proposal" aria-label={`Proposed Security Fix for ${fixProposal.path}`} key={fixProposal.path}>
               <div className="ai-report-header">
                 <h3>Proposed Security Fix</h3>
                 <span className="ai-model-tag">{fixProposal.model || "Gemini AI"}</span>
@@ -816,8 +824,8 @@ function App() {
               </div>
               <h4>Reviewable diff</h4>
               <div className="patch-actions">
-                <button type="button" className="upload-button" onClick={copyPatch}>Copy Patch</button>
-                {copyStatus && <span role="status">{copyStatus}</span>}
+                <button type="button" className="upload-button" onClick={() => copyPatch(fixProposal)}>Copy Patch</button>
+                {copiedPath === fixProposal.path && copyStatus && <span role="status">{copyStatus}</span>}
               </div>
               <pre className="diff-view"><code>{fixProposal.diff.split("\n").map((line, index) => (
                 <span className={line.startsWith("+") && !line.startsWith("+++") ? "diff-add" :
@@ -829,7 +837,7 @@ function App() {
               <h4>Recommended verification</h4><p>{fixProposal.verification}</p>
               <p className="agent-warning"><strong>Confidence limits:</strong> {fixProposal.limitations} This proposal has not been applied or verified.</p>
             </section>
-          )}
+          ))}
 
           {/* SCANNER DISCLAIMER */}
 

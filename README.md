@@ -18,7 +18,7 @@ FlowRescue AI accepts a ZIP upload or a public GitHub repository URL. It inspect
 - Gemini investigation of the first finding using a nearby code excerpt.
 - Autonomous investigation that can trace relevant imports and calls across multiple files using `list_project_files` and `read_project_file`.
 - An activity timeline and partial-result handling when Gemini becomes temporarily unavailable.
-- A read-only fix proposal with original code, replacement code, a copyable unified diff, side effects, verification suggestions, and confidence limits.
+- Read-only fix proposals with original code, replacement code, individually copyable unified diffs, side effects, verification suggestions, and confidence limits.
 
 ## Architecture
 
@@ -81,7 +81,7 @@ ZIP endpoints accept `multipart/form-data` with a `project` ZIP file. GitHub end
 | Run read-only agent | `POST /api/agent/investigate` | `POST /api/github/agent/investigate` |
 | Propose a fix | `POST /api/fix/propose` | `POST /api/github/fix/propose` |
 
-`GET /health` reports API availability. Investigation and proposal endpoints accept an optional zero-based `findingIndex` query parameter; the server checks that it refers to a finding in the fresh scan. GitHub investigation requests download and scan the current default branch again, so results can change if that branch changes between requests. The fix endpoint runs the read-only agent first and returns its activity steps with the proposal. A malformed model response is rejected instead of displayed.
+`GET /health` reports API availability. Investigation and proposal endpoints accept an optional zero-based `findingIndex` query parameter; the server checks that it refers to a finding in the fresh scan. GitHub investigation requests download and scan the current default branch again, so results can change if that branch changes between requests. The fix endpoint runs the read-only agent first and returns its activity steps plus a `proposals` array. Each array item is a separate file edit with its own `original`, `replacement`, and `diff`. The legacy `proposal` field contains the selected finding file's edit. A malformed model response is rejected instead of displayed.
 
 ## Security safeguards and limitations
 
@@ -89,7 +89,8 @@ ZIP endpoints accept `multipart/form-data` with a `project` ZIP file. GitHub end
 - Archive downloads are limited to 25 MB and 45 seconds. ZIP inspection allows at most 500 entries, 80 MB total uncompressed size, and 3 MB per entry. Unsafe paths and symbolic links are rejected.
 - Supported source extensions are `.js`, `.jsx`, `.ts`, and `.tsx`. Generated and dependency directories are skipped. Repository code is treated as data and is never executed.
 - Gemini's tools read only approved in-memory source files and bounded line ranges. The agent does not modify project files.
-- Fix proposals are limited to a small contiguous range in the selected existing file. The server derives the original code and diff from the inspected source; model-provided paths and ranges are validated. It rejects obvious no-op or behavior-disabling replacements and direct `eval()` or `Function()` calls. These checks cannot prove a proposed repair is safe. The dashboard displays code as text and has no Apply Fix action.
+- At most three distinct files can receive proposals. The finding file must be included; companion files must have been read successfully by the agent. Each edit is limited to a contiguous range of at most 40 lines within the source context sent to Gemini. The server checks the model's `original` against the imported file and derives each diff itself. It rejects invented paths, mismatched originals, obvious no-ops or behavior-disabling replacements, and direct `eval()` or `Function()` calls. These checks cannot prove a proposed repair is safe. The dashboard displays code as text and has no Apply Fix action.
+- Gemini receives a JSON response schema. At most three model calls are made per proposal request, including transient 503/504 retries and one revision after a malformed or invalid response. Revision feedback is a short validation code and fixed instruction; imported source and model output are never echoed in error messages.
 - Fix proposals currently require a simple project-relative path and LF line endings. The model can be temporarily unavailable, and no proposed patch is automatically tested or applied.
 - The Semgrep rules cover selected patterns, not every vulnerability. Findings and AI assessments require human verification. AI output is not a security audit.
 - This is a local prototype. It does not include hosted deployment, authentication, private repository access, or persistent scan history.
@@ -107,6 +108,6 @@ cd server && npm test
 cd ../web && npm run build && npm run lint
 ```
 
-The server tests cover valid and invalid repository URLs, public/private checks, redirect restrictions, download limits, rate-limit errors, patch format, path and range validation, malformed responses, and model failures. The sample ZIP files in `samples/` support local scanner checks. The public repository itself contains the synthetic `samples/multifile/` project for a GitHub import and agent demonstration; that project is read, never executed.
+The server tests cover valid and invalid repository URLs, public/private checks, redirect restrictions, download limits, rate-limit errors, patch format, path and range validation, exact original-content matching, cross-file bundles, malformed responses, and model failures. The sample ZIP files in `samples/` support local scanner checks. The public repository itself contains the synthetic `samples/multifile/` project for a GitHub import and agent demonstration; that project is read, never executed.
 
 For a live demo, scan `https://github.com/saianilpatil/flowrescue-ai`. Select the `samples/multifile/executor.js` finding to show the agent tracing through `calculator.js` and `app.js`. The simpler `samples/demo.js` finding is useful for demonstrating a fix proposal. Model availability and proposal quality can vary; invalid or unsafe proposals are rejected and can be retried.

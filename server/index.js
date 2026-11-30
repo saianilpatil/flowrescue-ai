@@ -384,7 +384,7 @@ function withProject(handler, github = false) {
       await handler(req, res, inspection, scan, project, finding);
     } catch (error) {
         if (error instanceof ProposalValidationError) {
-          return res.status(422).json({ error: error.message });
+          return res.status(422).json({ error: error.message, code: error.code });
         }
         console.error("FlowRescue request failed:", error?.name || "Error", error?.status || "");
 
@@ -540,11 +540,15 @@ app.post(
     if (investigation.status !== "complete") {
       return res.status(503).json({ error: "Investigation was incomplete. Retry before proposing a fix." });
     }
-    const proposal = await generateFixProposal(finding, inspection.sources, investigation.analysis);
+    const allowedPaths = investigation.steps
+      .filter((step) => step.success && step.tool === "read_project_file" && typeof step.path === "string")
+      .map((step) => step.path);
+    const bundle = await generateFixProposal(finding, inspection.sources, investigation.analysis, { allowedPaths });
     return res.json({
       project,
       finding,
-      proposal,
+      proposal: bundle.proposals.find((item) => item.path === finding.file),
+      proposals: bundle.proposals,
       investigation: {
         status: investigation.status,
         analysis: investigation.analysis,
