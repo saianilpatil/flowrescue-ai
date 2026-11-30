@@ -4,7 +4,7 @@ import type { ChangeEvent, DragEvent } from "react";
 import ReactMarkdown from "react-markdown";
 import "./App.css";
 
-const API_URL = "http://localhost:3001";
+const API_URL = import.meta.env.VITE_API_URL || "http://localhost:3001";
 const MAX_FILE_SIZE = 25 * 1024 * 1024;
 
 // -------------------------------------------
@@ -56,6 +56,21 @@ type AgentResult = {
   disclaimer?: string;
 };
 
+type FixProposal = {
+  path: string;
+  startLine: number;
+  endLine: number;
+  original: string;
+  replacement: string;
+  diff: string;
+  vulnerability: string;
+  explanation: string;
+  sideEffects: string;
+  verification: string;
+  limitations: string;
+  model: string;
+};
+
 // -------------------------------------------
 // MAIN APPLICATION
 // -------------------------------------------
@@ -82,14 +97,21 @@ function App() {
   const [agentRunning, setAgentRunning] = useState(false);
   const [agentResult, setAgentResult] =
     useState<AgentResult | null>(null);
+  const [selectedFindingIndex, setSelectedFindingIndex] = useState(0);
+  const [proposing, setProposing] = useState(false);
+  const [fixProposal, setFixProposal] = useState<FixProposal | null>(null);
+  const [copyStatus, setCopyStatus] = useState("");
 
-  const busy = scanning || investigating || agentRunning;
+  const busy = scanning || investigating || agentRunning || proposing;
 
   function resetReports() {
     setError("");
     setResult(null);
     setInvestigation(null);
     setAgentResult(null);
+    setFixProposal(null);
+    setCopyStatus("");
+    setSelectedFindingIndex(0);
   }
 
   function projectRequest() {
@@ -206,7 +228,7 @@ function App() {
 
     try {
       const response = await fetch(
-        `${API_URL}${request.prefix}/investigate`,
+        `${API_URL}${request.prefix}/investigate?findingIndex=${selectedFindingIndex}`,
         request.options
       );
 
@@ -249,7 +271,7 @@ function App() {
 
     try {
       const response = await fetch(
-        `${API_URL}${request.prefix}/agent/investigate`,
+        `${API_URL}${request.prefix}/agent/investigate?findingIndex=${selectedFindingIndex}`,
         request.options
       );
 
@@ -280,6 +302,60 @@ function App() {
       );
     } finally {
       setAgentRunning(false);
+    }
+  }
+
+  async function proposeFix() {
+    if (!result?.findings.length || busy) return;
+    setProposing(true);
+    setFixProposal(null);
+    setCopyStatus("");
+    setError("");
+    const request = projectRequest();
+    try {
+      const response = await fetch(
+        `${API_URL}${request.prefix}/fix/propose?findingIndex=${selectedFindingIndex}`,
+        request.options
+      );
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Fix proposal failed.");
+      const proposal = data.proposal;
+      if (!proposal || typeof proposal.path !== "string" ||
+          typeof proposal.original !== "string" ||
+          typeof proposal.replacement !== "string" ||
+          typeof proposal.diff !== "string" ||
+          typeof proposal.vulnerability !== "string" ||
+          typeof proposal.explanation !== "string" ||
+          typeof proposal.sideEffects !== "string" ||
+          typeof proposal.verification !== "string" ||
+          typeof proposal.limitations !== "string" ||
+          proposal.path !== result.findings[selectedFindingIndex]?.file ||
+          !proposal.diff.startsWith(`--- a/${proposal.path}\n+++ b/${proposal.path}\n`)) {
+        throw new Error("The fix proposal response was invalid.");
+      }
+      setFixProposal(proposal as FixProposal);
+      if (data.investigation?.status === "complete" &&
+          Array.isArray(data.investigation.steps)) {
+        setAgentResult({
+          project: data.project,
+          finding: data.finding,
+          ...data.investigation,
+        } as AgentResult);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to generate a fix proposal.");
+    } finally {
+      setProposing(false);
+    }
+  }
+
+  async function copyPatch() {
+    if (!fixProposal) return;
+    try {
+      await navigator.clipboard.writeText(fixProposal.diff);
+      setCopyStatus("Patch copied to clipboard.");
+    } catch {
+      setCopyStatus("Clipboard access failed. Select and copy the diff below.");
     }
   }
 
@@ -485,6 +561,27 @@ function App() {
             ))
           )}
 
+          {result.findings.length > 0 && (
+            <div className="finding-choice">
+              <label htmlFor="finding-select">Finding to investigate and repair</label>
+              <select id="finding-select" value={selectedFindingIndex} disabled={busy}
+                onChange={(event) => {
+                  setSelectedFindingIndex(Number(event.target.value));
+                  setInvestigation(null);
+                  setAgentResult(null);
+                  setFixProposal(null);
+                  setCopyStatus("");
+                  setError("");
+                }}>
+                {result.findings.map((finding, index) => (
+                  <option key={`${finding.file}-${finding.line}-${index}`} value={index}>
+                    {finding.rule} — {finding.file}:{finding.line}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           {/* STANDARD AI INVESTIGATION */}
 
           {result.findings.length > 0 && (
@@ -492,8 +589,8 @@ function App() {
               <h3>AI Security Investigator</h3>
 
               <p className="result-subtitle">
-                Ask Gemini to investigate the first
-                detected finding using the relevant
+                Ask Gemini to investigate the selected
+                finding using the relevant
                 code excerpt.
               </p>
 
@@ -504,7 +601,7 @@ function App() {
               >
                 {investigating
                   ? "Gemini is investigating..."
-                  : "✦ Investigate First Finding with AI"}
+                  : "✦ Investigate Selected Finding with AI"}
               </button>
 
               {investigating && (
@@ -688,6 +785,52 @@ function App() {
             </div>
           )}
 
+          {result.findings.length > 0 && (
+            <div className="investigation-section">
+              <h3>Proposed Security Fix</h3>
+              <p className="result-subtitle">
+                Generate a reviewable proposal for the selected finding.
+                The agent reads source files but never changes them.
+              </p>
+              <button className="scan-button" onClick={proposeFix} disabled={busy}>
+                {proposing ? "Investigating and proposing..." : "✦ Generate Fix Proposal"}
+              </button>
+              {proposing && <p className="security-note" role="status">
+                Gemini is investigating the finding and preparing a patch for review.
+              </p>}
+            </div>
+          )}
+
+          {fixProposal && (
+            <section className="ai-report fix-proposal" aria-label="Proposed Security Fix">
+              <div className="ai-report-header">
+                <h3>Proposed Security Fix</h3>
+                <span className="ai-model-tag">{fixProposal.model || "Gemini AI"}</span>
+              </div>
+              <p className="result-subtitle">{fixProposal.path}, lines {fixProposal.startLine}–{fixProposal.endLine}</p>
+              <h4>Vulnerability addressed</h4>
+              <p>{fixProposal.vulnerability}</p>
+              <div className="fix-comparison">
+                <div><h4>Before</h4><pre><code>{fixProposal.original}</code></pre></div>
+                <div><h4>Proposed replacement</h4><pre><code>{fixProposal.replacement}</code></pre></div>
+              </div>
+              <h4>Reviewable diff</h4>
+              <div className="patch-actions">
+                <button type="button" className="upload-button" onClick={copyPatch}>Copy Patch</button>
+                {copyStatus && <span role="status">{copyStatus}</span>}
+              </div>
+              <pre className="diff-view"><code>{fixProposal.diff.split("\n").map((line, index) => (
+                <span className={line.startsWith("+") && !line.startsWith("+++") ? "diff-add" :
+                  line.startsWith("-") && !line.startsWith("---") ? "diff-remove" :
+                  line.startsWith("@@") ? "diff-hunk" : ""} key={index}>{line}{"\n"}</span>
+              ))}</code></pre>
+              <h4>Why this change</h4><p>{fixProposal.explanation}</p>
+              <h4>Possible side effects</h4><p>{fixProposal.sideEffects}</p>
+              <h4>Recommended verification</h4><p>{fixProposal.verification}</p>
+              <p className="agent-warning"><strong>Confidence limits:</strong> {fixProposal.limitations} This proposal has not been applied or verified.</p>
+            </section>
+          )}
+
           {/* SCANNER DISCLAIMER */}
 
           <p className="security-note">
@@ -719,10 +862,10 @@ function App() {
 
         <div>
           <span className="feature-icon">✓</span>
-          <h3>Repair & Verify</h3>
+          <h3>Propose & Review</h3>
           <p>
-            Review proposed fixes and verify
-            results. Coming in a future phase.
+            Review AI-generated fixes and copy a patch.
+            Applying and verifying changes comes next.
           </p>
         </div>
       </section>

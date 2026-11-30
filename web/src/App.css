@@ -342,6 +342,44 @@
   color: #94a3b8;
 }
 
+.finding-choice {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 22px 0;
+}
+
+.finding-choice label { font-weight: 700; font-size: 14px; }
+.finding-choice select {
+  width: 100%;
+  padding: 12px;
+  border: 1px solid #35465b;
+  border-radius: 9px;
+  background: #0a101b;
+  color: #f1f5f9;
+  font: inherit;
+}
+
+.fix-proposal p { color: #cbd5e1; line-height: 1.6; }
+.fix-comparison { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.fix-comparison > div { min-width: 0; }
+.fix-comparison pre, .diff-view {
+  overflow-x: auto;
+  padding: 14px;
+  border: 1px solid #35465b;
+  border-radius: 9px;
+  background: #0a1820;
+  color: #e2e8f0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.patch-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+.patch-actions .upload-button { border: 0; margin: 0; }
+.patch-actions span { color: #99f6e4; font-size: 13px; }
+.diff-view .diff-add { color: #86efac; background: #123429; display: inline-block; min-width: 100%; }
+.diff-view .diff-remove { color: #fca5a5; background: #3c2029; display: inline-block; min-width: 100%; }
+.diff-view .diff-hunk { color: #93c5fd; }
+
 /* Gemini AI Investigation */
 
 .investigation-section {
@@ -594,6 +632,7 @@ footer {
 }
 
 @media (max-width: 650px) {
+  .fix-comparison { grid-template-columns: 1fr; }
   .agent-step {
     padding: 12px;
   }

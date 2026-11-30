@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { investigateFinding } from "./investigator.js";
 import { runSecurityAgent } from "./agent.js";
 import { downloadPublicRepository, GitHubImportError } from "./github.js";
+import { generateFixProposal, ProposalValidationError } from "./fix.js";
 
 // -------------------------------------------
 // 1. SERVER CONFIGURATION
@@ -40,7 +41,7 @@ const rulesPath = fileURLToPath(
 app.disable("x-powered-by");
 app.use(
   cors({
-    origin: "http://localhost:5173",
+    origin: process.env.WEB_ORIGIN || "http://localhost:5173",
   })
 );
 app.use("/api/github", express.json({ limit: "1kb" }));
@@ -373,9 +374,19 @@ function withProject(handler, github = false) {
 
     try {
       const scan = await scanWithSemgrep(inspection.sources);
-      await handler(req, res, inspection, scan, project);
+      const rawIndex = req.query.findingIndex;
+      if (rawIndex !== undefined &&
+          (typeof rawIndex !== "string" || !/^(0|[1-9]\d*)$/.test(rawIndex) ||
+           Number(rawIndex) >= scan.findings.length)) {
+        return res.status(400).json({ error: "Select a finding from this scan." });
+      }
+      const finding = scan.findings[Number(rawIndex ?? 0)] ?? null;
+      await handler(req, res, inspection, scan, project, finding);
     } catch (error) {
-        console.error("FlowRescue request failed:", error);
+        if (error instanceof ProposalValidationError) {
+          return res.status(422).json({ error: error.message });
+        }
+        console.error("FlowRescue request failed:", error?.name || "Error", error?.status || "");
 
         if (res.headersSent) return;
 
@@ -438,7 +449,7 @@ app.post(
 
 app.post(
   ["/api/investigate", "/api/github/investigate"],
-  (req, res, next) => withProject(async (_req, res, inspection, scan, project) => {
+  (req, res, next) => withProject(async (_req, res, inspection, scan, project, finding) => {
     if (!process.env.GEMINI_API_KEY) {
       return res.status(503).json({
         error: "Gemini API is not configured.",
@@ -455,7 +466,6 @@ app.post(
       });
     }
 
-    const finding = scan.findings[0];
     const analysis = await investigateFinding(
       finding,
       inspection.sources
@@ -479,7 +489,7 @@ app.post(
 
 app.post(
   ["/api/agent/investigate", "/api/github/agent/investigate"],
-  (req, res, next) => withProject(async (_req, res, inspection, scan, project) => {
+  (req, res, next) => withProject(async (_req, res, inspection, scan, project, finding) => {
     if (scan.findings.length === 0) {
       return res.json({
         project,
@@ -498,7 +508,6 @@ app.post(
       });
     }
 
-    const finding = scan.findings[0];
     const agentResult = await runSecurityAgent(
       finding,
       inspection.sources
@@ -513,6 +522,36 @@ app.post(
       disclaimer:
         "AI-generated assessments require human verification. " +
         "The agent cannot modify or execute imported code.",
+    });
+  }, req.path.startsWith("/api/github/"))(req, res, next)
+);
+
+// A proposal is returned as data. No source file or repository is modified.
+app.post(
+  ["/api/fix/propose", "/api/github/fix/propose"],
+  (req, res, next) => withProject(async (_req, res, inspection, scan, project, finding) => {
+    if (!finding) {
+      return res.status(400).json({ error: "No finding is available for a fix proposal." });
+    }
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(503).json({ error: "Gemini API is not configured." });
+    }
+    const investigation = await runSecurityAgent(finding, inspection.sources);
+    if (investigation.status !== "complete") {
+      return res.status(503).json({ error: "Investigation was incomplete. Retry before proposing a fix." });
+    }
+    const proposal = await generateFixProposal(finding, inspection.sources, investigation.analysis);
+    return res.json({
+      project,
+      finding,
+      proposal,
+      investigation: {
+        status: investigation.status,
+        analysis: investigation.analysis,
+        steps: investigation.steps,
+        model: investigation.model,
+      },
+      disclaimer: "AI-generated fix proposal. Review behavior and verify before applying it manually.",
     });
   }, req.path.startsWith("/api/github/"))(req, res, next)
 );
