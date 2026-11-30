@@ -641,6 +641,8 @@ footer {
 
 @media (max-width: 650px) {
   .fix-comparison { grid-template-columns: 1fr; }
+  .patch-actions { align-items: stretch; }
+  .patch-actions .scan-button, .patch-actions .review-button { width: 100%; }
   .agent-step {
     padding: 12px;
   }

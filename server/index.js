@@ -17,6 +17,7 @@ import { runSecurityAgent } from "./agent.js";
 import { downloadPublicRepository, GitHubImportError } from "./github.js";
 import { generateFixProposal, ProposalValidationError } from "./fix.js";
 import { createPatchReviewStore, PatchReviewError } from "./patch.js";
+import { findingFingerprint, findingIdentity } from "./patch.js";
 
 // -------------------------------------------
 // 1. SERVER CONFIGURATION
@@ -48,6 +49,15 @@ app.use(
 app.use("/api/github", express.json({ limit: "1kb" }));
 app.use("/api/patch", express.json({ limit: "2kb" }));
 const patchReviews = createPatchReviewStore();
+// Local test seams use the same routes and validators with scripted model and
+// transport responses. No imported project code is ever loaded or executed.
+app.locals.services = {
+  downloadPublicRepository,
+  runSecurityAgent,
+  generateFixProposal,
+  scanWithSemgrep,
+  hasModel: Boolean(process.env.GEMINI_API_KEY),
+};
 
 // -------------------------------------------
 // 2. FILE UPLOAD CONFIGURATION
@@ -280,7 +290,7 @@ async function scanWithSemgrep(sources) {
         { mode: 0o600 }
       );
 
-      fileMap.set(safeName, source.name);
+      fileMap.set(safeName, source);
     }
 
     if (fileMap.size === 0) {
@@ -313,7 +323,9 @@ async function scanWithSemgrep(sources) {
       throw new Error("Semgrep reported scan errors.");
     }
 
-    const findings = (output.results || []).map((item) => ({
+    const findings = (output.results || []).map((item) => {
+      const source = fileMap.get(basename(item.path));
+      const finding = {
       rule: item.check_id,
       severity:
         item.extra?.severity === "ERROR"
@@ -321,13 +333,19 @@ async function scanWithSemgrep(sources) {
           : item.extra?.severity === "WARNING"
             ? "medium"
             : "low",
-      file:
-        fileMap.get(basename(item.path)) ?? "unknown",
+      file: source?.name ?? "unknown",
       line: item.start.line,
+      column: item.start.col,
+      endLine: item.end?.line ?? item.start.line,
+      endColumn: item.end?.col,
+      fingerprint: findingFingerprint(source?.content, item.start.line,
+        item.end?.line ?? item.start.line, item.start.col, item.end?.col),
       description:
         item.extra?.message ?? "Potential security issue.",
       status: "potential_issue",
-    }));
+      };
+      return { ...finding, id: findingIdentity(finding) };
+    });
 
     return {
       filesScanned: fileMap.size,
@@ -356,7 +374,7 @@ function withProject(handler, github = false) {
         if (req.is("application/json") !== "application/json") {
           return res.status(415).json({ error: "Send a JSON body with a repositoryUrl." });
         }
-        ({ buffer, project } = await downloadPublicRepository(req.body?.repositoryUrl));
+        ({ buffer, project } = await req.app.locals.services.downloadPublicRepository(req.body?.repositoryUrl));
       } else {
         await new Promise((resolve, reject) => upload(req, res, (error) => error ? reject(error) : resolve()));
         if (!req.file) {
@@ -382,7 +400,7 @@ function withProject(handler, github = false) {
     }
 
     try {
-      const scan = await scanWithSemgrep(inspection.sources);
+      const scan = await req.app.locals.services.scanWithSemgrep(inspection.sources);
       const rawIndex = req.query.findingIndex;
       if (rawIndex !== undefined &&
           (typeof rawIndex !== "string" || !/^(0|[1-9]\d*)$/.test(rawIndex) ||
@@ -462,7 +480,7 @@ app.post(
 app.post(
   ["/api/investigate", "/api/github/investigate"],
   (req, res, next) => withProject(async (_req, res, inspection, scan, project, finding) => {
-    if (!process.env.GEMINI_API_KEY) {
+    if (!req.app.locals.services.hasModel) {
       return res.status(503).json({
         error: "Gemini API is not configured.",
       });
@@ -514,13 +532,13 @@ app.post(
       });
     }
 
-    if (!process.env.GEMINI_API_KEY) {
+    if (!req.app.locals.services.hasModel) {
       return res.status(503).json({
         error: "Gemini API is not configured.",
       });
     }
 
-    const agentResult = await runSecurityAgent(
+    const agentResult = await req.app.locals.services.runSecurityAgent(
       finding,
       inspection.sources
     );
@@ -545,17 +563,17 @@ app.post(
     if (!finding) {
       return res.status(400).json({ error: "No finding is available for a fix proposal." });
     }
-    if (!process.env.GEMINI_API_KEY) {
+    if (!req.app.locals.services.hasModel) {
       return res.status(503).json({ error: "Gemini API is not configured." });
     }
-    const investigation = await runSecurityAgent(finding, inspection.sources);
+    const investigation = await req.app.locals.services.runSecurityAgent(finding, inspection.sources);
     if (investigation.status !== "complete") {
       return res.status(503).json({ error: "Investigation was incomplete. Retry before proposing a fix." });
     }
     const allowedPaths = investigation.steps
       .filter((step) => step.success && step.tool === "read_project_file" && typeof step.path === "string")
       .map((step) => step.path);
-    const bundle = await generateFixProposal(finding, inspection.sources, investigation.analysis, { allowedPaths });
+    const bundle = await req.app.locals.services.generateFixProposal(finding, inspection.sources, investigation.analysis, { allowedPaths });
     const review = patchReviews.create({
       sources: inspection.sources,
       findings: scan.findings,
@@ -604,7 +622,7 @@ function patchRoute(operation) {
 
 app.post("/api/patch/decision", patchRoute((body) => patchReviews.decide(body)));
 app.post("/api/patch/verify", patchRoute((body) =>
-  patchReviews.verify({ snapshotId: body.snapshotId, scan: scanWithSemgrep })));
+  patchReviews.verify({ snapshotId: body.snapshotId, scan: app.locals.services.scanWithSemgrep })));
 app.post("/api/patch/discard", patchRoute((body) => patchReviews.discard(body)));
 
 // Keep malformed request bodies out of logs and API responses.
@@ -626,4 +644,4 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   });
 }
 
-export { app, scanWithSemgrep };
+export { app, inspectProject, scanWithSemgrep };

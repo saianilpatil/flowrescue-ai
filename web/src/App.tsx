@@ -12,10 +12,15 @@ const MAX_FILE_SIZE = 25 * 1024 * 1024;
 // -------------------------------------------
 
 type Finding = {
+  id?: string;
   rule: string;
   severity: string;
   file: string;
   line: number;
+  column?: number;
+  endLine?: number;
+  endColumn?: number;
+  fingerprint?: string | null;
   description: string;
   status: string;
 };
@@ -78,6 +83,7 @@ type PatchVerification = {
   afterCount: number;
   resolved: Finding[];
   remaining: { before: Finding; after: Finding }[];
+  ambiguous: { before: Finding; after: Finding }[];
   newlyIntroduced: Finding[];
   warning: string;
 };
@@ -115,6 +121,7 @@ function App() {
   const [decisions, setDecisions] = useState<Record<string, "pending" | "approved" | "rejected">>({});
   const [verification, setVerification] = useState<PatchVerification | null>(null);
   const [patchBusy, setPatchBusy] = useState(false);
+  const [patchStatus, setPatchStatus] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
   const [copiedPath, setCopiedPath] = useState("");
 
@@ -138,6 +145,7 @@ function App() {
     setSnapshotId("");
     setDecisions({});
     setVerification(null);
+    setPatchStatus("");
     setCopyStatus("");
     setCopiedPath("");
     setSelectedFindingIndex(0);
@@ -342,6 +350,7 @@ function App() {
     setSnapshotId("");
     setDecisions({});
     setVerification(null);
+    setPatchStatus("");
     setCopyStatus("");
     setCopiedPath("");
     setError("");
@@ -407,7 +416,9 @@ function App() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const data = await response.json();
+    const data = await response.json().catch(() => ({
+      error: "The server returned an invalid response. Retry this action.",
+    }));
     if (!response.ok) throw new Error(data.error || "Patch review failed.");
     return data;
   }
@@ -416,10 +427,12 @@ function App() {
     if (!snapshotId || patchBusy) return;
     setPatchBusy(true);
     setError("");
+    setPatchStatus("");
     try {
       await patchRequest("decision", { snapshotId, proposalId, decision });
       setDecisions((current) => ({ ...current, [proposalId]: decision }));
       setVerification(null);
+      setPatchStatus(decision === "approved" ? "Approved for isolated verification." : "Rejected; this edit will not be verified.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to record the decision.");
     } finally {
@@ -432,9 +445,19 @@ function App() {
     setPatchBusy(true);
     setError("");
     setVerification(null);
+    setPatchStatus("Running Semgrep on approved edits in an isolated snapshot...");
     try {
-      setVerification(await patchRequest("verify", { snapshotId }) as PatchVerification);
+      const data = await patchRequest("verify", { snapshotId }) as PatchVerification;
+      if (!Array.isArray(data.application) || !Array.isArray(data.resolved) ||
+          !Array.isArray(data.remaining) || !Array.isArray(data.ambiguous) ||
+          !Array.isArray(data.newlyIntroduced) ||
+          !Number.isInteger(data.beforeCount) || !Number.isInteger(data.afterCount)) {
+        throw new Error("Verification returned incomplete results. Retry the scan.");
+      }
+      setVerification(data);
+      setPatchStatus("Isolated Semgrep re-scan complete. Review the findings below.");
     } catch (err) {
+      setPatchStatus("");
       setError(err instanceof Error ? err.message : "Verification failed. Original source is unchanged.");
     } finally {
       setPatchBusy(false);
@@ -450,6 +473,7 @@ function App() {
       setSnapshotId("");
       setDecisions({});
       setVerification(null);
+      setPatchStatus("");
       setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to discard the snapshot.");
@@ -673,6 +697,7 @@ function App() {
                   setSnapshotId("");
                   setDecisions({});
                   setVerification(null);
+                  setPatchStatus("");
                   setCopyStatus("");
                   setCopiedPath("");
                   setError("");
@@ -944,6 +969,7 @@ function App() {
             <div className="ai-report-header"><h3>Patch Review &amp; Verification</h3></div>
             <p>Review each file separately. Only approved edits are applied to a temporary snapshot; the uploaded ZIP and GitHub repository remain unchanged.</p>
             <p>{fixProposals.filter((proposal) => decisions[proposal.id] === "approved").length} approved · {fixProposals.filter((proposal) => decisions[proposal.id] === "rejected").length} rejected · {fixProposals.filter((proposal) => decisions[proposal.id] === "pending").length} pending</p>
+            {patchStatus && <p className="security-note" role="status">{patchStatus}</p>}
             <div className="patch-actions">
               <button type="button" className="scan-button" onClick={verifyPatch}
                 disabled={patchBusy || !fixProposals.some((proposal) => decisions[proposal.id] === "approved")}>
@@ -961,9 +987,10 @@ function App() {
                 </div>
               </div>)}
               <h4>Semgrep findings: {verification.beforeCount} before → {verification.afterCount} after</h4>
-              <p>Disappeared: {verification.resolved.length} · Remaining: {verification.remaining.length} · Newly detected: {verification.newlyIntroduced.length}</p>
-              {verification.resolved.length > 0 && <div><h4>Disappeared findings</h4>{verification.resolved.map((item, index) => <p key={index}>{item.rule} · {item.file}:{item.line}</p>)}</div>}
-              {verification.remaining.length > 0 && <div><h4>Remaining findings</h4>{verification.remaining.map((item, index) => <p key={index}>{item.after.rule} · {item.after.file}:{item.after.line}</p>)}</div>}
+              <p>Disappeared: {verification.resolved.length} · Remaining: {verification.remaining.length} · Ambiguous: {verification.ambiguous.length} · Newly detected: {verification.newlyIntroduced.length}</p>
+              {verification.resolved.length > 0 && <div><h4>Disappeared from Semgrep</h4>{verification.resolved.map((item, index) => <p key={index}>{item.rule} · {item.file}:{item.line}</p>)}</div>}
+              {verification.remaining.length > 0 && <div><h4>Remaining findings</h4>{verification.remaining.map((item, index) => <p key={index}>{item.after.rule} · {item.after.file}:{item.after.line} (was line {item.before.line})</p>)}</div>}
+              {verification.ambiguous.length > 0 && <div className="agent-warning"><h4>Identity uncertain</h4><p>These findings share a rule and file, but their source fingerprints and locations do not establish whether the same occurrence survived. Review both locations.</p>{verification.ambiguous.map((item, index) => <p key={index}>{item.before.rule} · {item.before.file}: before line {item.before.line}, after line {item.after.line}</p>)}</div>}
               {verification.newlyIntroduced.length > 0 && <div className="agent-warning"><h4>Newly detected findings</h4>{verification.newlyIntroduced.map((item, index) => <p key={index}>{item.rule} · {item.file}:{item.line}</p>)}</div>}
               <p className="agent-warning">{verification.warning}</p>
             </div>}
@@ -1002,8 +1029,8 @@ function App() {
           <span className="feature-icon">✓</span>
           <h3>Propose & Review</h3>
           <p>
-            Review AI-generated fixes and copy a patch.
-            Applying and verifying changes comes next.
+            Approve individual edits and compare Semgrep findings
+            on an isolated patched snapshot.
           </p>
         </div>
       </section>

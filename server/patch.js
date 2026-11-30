@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { validateFixBundle, ProposalValidationError, safePath } from "./fix.js";
 
 const TTL_MS = 15 * 60_000;
@@ -13,7 +14,6 @@ export class PatchReviewError extends Error {
   }
 }
 
-const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 const validId = (value) => typeof value === "string" && /^[a-f0-9-]{36}$/.test(value);
 
 function linesOf(content) {
@@ -26,26 +26,119 @@ function findingKey(finding) {
   return `${finding.rule}\0${finding.file}`;
 }
 
-export function compareFindings(before, after) {
-  // Pair identical rule/file occurrences. Line movement from a patch does not
-  // turn a persisting finding into a false "resolved" plus "new" pair.
-  const buckets = new Map();
-  for (const finding of before) {
-    const key = findingKey(finding);
-    if (!buckets.has(key)) buckets.set(key, []);
-    buckets.get(key).push(finding);
-  }
-  const remaining = [];
-  const newlyIntroduced = [];
-  for (const finding of after) {
-    const bucket = buckets.get(findingKey(finding));
-    if (bucket?.length) {
-      remaining.push({ before: bucket.shift(), after: finding });
+function hash(value) {
+  return createHash("sha256").update(value).digest("hex").slice(0, 24);
+}
+
+export function findingFingerprint(content, startLine, endLine = startLine,
+  startColumn, endColumn) {
+  if (typeof content !== "string" || !Number.isInteger(startLine) ||
+      !Number.isInteger(endLine) || startLine < 1 || endLine < startLine) return null;
+  const lines = linesOf(content).slice(startLine - 1, endLine);
+  if (Number.isInteger(startColumn) && startColumn > 0 &&
+      Number.isInteger(endColumn) && endColumn > 0 && lines.length) {
+    if (lines.length === 1) {
+      lines[0] = lines[0].slice(startColumn - 1, endColumn - 1);
     } else {
-      newlyIntroduced.push(finding);
+      lines[0] = lines[0].slice(startColumn - 1);
+      lines[lines.length - 1] = lines[lines.length - 1].slice(0, endColumn - 1);
     }
   }
-  return { resolved: [...buckets.values()].flat(), remaining, newlyIntroduced };
+  const span = lines.join("\n").replace(/\s+/g, " ").trim();
+  return span ? hash(span) : null;
+}
+
+export function findingIdentity(finding) {
+  return hash([finding.file, finding.rule, finding.line,
+    finding.column ?? "", finding.endLine ?? finding.line,
+    finding.endColumn ?? "", finding.fingerprint ?? ""].join("\0"));
+}
+
+function expectedLocation(finding, patches) {
+  let offset = 0;
+  const changes = patches.filter((patch) => patch.path === finding.file)
+    .sort((a, b) => a.startLine - b.startLine);
+  for (const patch of changes) {
+    const replacementLines = linesOf(patch.replacement).length;
+    if (finding.line < patch.startLine) break;
+    if (finding.line <= patch.endLine) {
+      return { start: patch.startLine + offset,
+        end: patch.startLine + offset + replacementLines - 1, edited: true };
+    }
+    offset += replacementLines - (patch.endLine - patch.startLine + 1);
+  }
+  return { start: finding.line + offset, end: finding.line + offset, edited: false };
+}
+
+export function compareFindings(before, after, patches = []) {
+  const usedBefore = new Set();
+  const usedAfter = new Set();
+  const remaining = [];
+  const ambiguous = [];
+  const match = (i, j, evidence) => {
+    usedBefore.add(i);
+    usedAfter.add(j);
+    remaining.push({ before: before[i], after: after[j], evidence });
+  };
+  // Stable matched-source fingerprints survive line shifts. Prefer the closest
+  // expected location when identical code occurs more than once.
+  for (let i = 0; i < before.length; i++) {
+    const old = before[i];
+    if (!old.fingerprint) continue;
+    const location = expectedLocation(old, patches);
+    const candidates = after.map((item, index) => ({ item, index }))
+      .filter(({ item, index }) => !usedAfter.has(index) &&
+        findingKey(item) === findingKey(old) && item.fingerprint === old.fingerprint &&
+        item.line >= location.start && item.line <= location.end)
+      .sort((a, b) => (Math.abs(a.item.line - location.start) * 1000 +
+        Math.abs((a.item.column ?? 0) - (old.column ?? 0))) -
+        (Math.abs(b.item.line - location.start) * 1000 +
+        Math.abs((b.item.column ?? 0) - (old.column ?? 0))));
+    if (candidates.length) match(i, candidates[0].index, "source fingerprint");
+  }
+  // The same source text can be relocated beyond a mapped edit. Keep its
+  // identity linked, but mark the unexplained move as uncertain.
+  for (let i = 0; i < before.length; i++) {
+    if (usedBefore.has(i) || !before[i].fingerprint) continue;
+    const j = after.findIndex((item, index) => !usedAfter.has(index) &&
+      findingKey(item) === findingKey(before[i]) &&
+      item.fingerprint === before[i].fingerprint);
+    if (j !== -1) {
+      usedBefore.add(i);
+      usedAfter.add(j);
+      ambiguous.push({ before: before[i], after: after[j] });
+    }
+  }
+  // An edit can change the matched text while the same rule remains in that
+  // exact edited range. Pair only unambiguous one-to-one locations.
+  for (let i = 0; i < before.length; i++) {
+    if (usedBefore.has(i)) continue;
+    const old = before[i];
+    const location = expectedLocation(old, patches);
+    const candidates = after.map((item, index) => ({ item, index }))
+      .filter(({ item, index }) => !usedAfter.has(index) &&
+        findingKey(item) === findingKey(old) &&
+        item.line >= location.start && item.line <= location.end &&
+        (location.edited || !old.fingerprint || !item.fingerprint ||
+          old.fingerprint === item.fingerprint));
+    if (candidates.length === 1) match(i, candidates[0].index, "mapped location");
+  }
+  // Same rule/file but no dependable identity: do not assert either removal or
+  // introduction. Expose the uncertainty instead of guessing.
+  for (let i = 0; i < before.length; i++) {
+    if (usedBefore.has(i)) continue;
+    const j = after.findIndex((item, index) => !usedAfter.has(index) &&
+      findingKey(item) === findingKey(before[i]));
+    if (j !== -1) {
+      usedBefore.add(i);
+      usedAfter.add(j);
+      ambiguous.push({ before: before[i], after: after[j] });
+    }
+  }
+  const resolved = before.filter((_, index) => !usedBefore.has(index));
+  const newlyIntroduced = [];
+  after.forEach((finding, index) => { if (!usedAfter.has(index)) newlyIntroduced.push(finding); });
+  return { resolved, remaining, ambiguous, newlyIntroduced };
 }
 
 export function applyApprovedChanges(sources, proposals) {
@@ -134,6 +227,7 @@ export function createPatchReviewStore({ now = () => Date.now(), ttlMs = TTL_MS 
         sources: Object.freeze(sourceCopy), findings: Object.freeze(findings.map((item) => Object.freeze({ ...item }))),
         finding: Object.freeze({ ...finding }), proposals: Object.freeze(proposalCopy),
         decisions: new Map(proposalCopy.map((proposal) => [proposal.id, "pending"])),
+        revision: 0,
       });
       return { snapshotId, proposals: proposalCopy, expiresAt: reviews.get(snapshotId).expiresAt };
     },
@@ -144,6 +238,7 @@ export function createPatchReviewStore({ now = () => Date.now(), ttlMs = TTL_MS 
         throw new PatchReviewError("Choose Approve or Reject for a proposal in this snapshot.");
       }
       review.decisions.set(proposalId, decision);
+      review.revision++;
       return { proposalId, status: decision };
     },
     async verify({ snapshotId, scan }) {
@@ -159,18 +254,23 @@ export function createPatchReviewStore({ now = () => Date.now(), ttlMs = TTL_MS 
       }
       const approved = validated.proposals.filter((_, index) =>
         review.decisions.get(review.proposals[index].id) === "approved");
+      const revision = review.revision;
+      const decisions = review.proposals.map((proposal) => ({ id: proposal.id, path: proposal.path,
+        status: review.decisions.get(proposal.id) }));
       const { patched, patches } = applyApprovedChanges(review.sources, approved);
       const after = await scan(patched);
+      if (get(snapshotId) !== review || review.revision !== revision) {
+        throw new PatchReviewError("Review decisions changed during verification. Run verification again.", 409);
+      }
       if (!after || !Array.isArray(after.findings)) {
         throw new PatchReviewError("Semgrep verification did not return findings.", 503);
       }
       return {
         application: patches,
-        decisions: review.proposals.map((proposal) => ({ id: proposal.id, path: proposal.path,
-          status: review.decisions.get(proposal.id) })),
+        decisions,
         beforeCount: review.findings.length,
         afterCount: after.findings.length,
-        ...compareFindings(review.findings, after.findings),
+        ...compareFindings(review.findings, after.findings, patches),
         warning: "A disappeared Semgrep finding is not proof of a secure fix. Review the patch and test it in a trusted environment.",
       };
     },

@@ -55,6 +55,26 @@ test("rejects a redirect to another host", async () => {
   assert.equal(calls, 2);
 });
 
+test("rejects a codeload redirect to a different repository", async () => {
+  let calls = 0;
+  await assert.rejects(downloadPublicRepository("https://github.com/acme/demo", {
+    fetchImpl: async () => ++calls === 1 ? metadata() : new Response(null, {
+      status: 302, headers: { location: "https://codeload.github.com/acme/other/legacy.zip/main" },
+    }),
+  }), { status: 502 });
+  assert.equal(calls, 2);
+});
+
+test("stops after the bounded archive redirect count", async () => {
+  let calls = 0;
+  await assert.rejects(downloadPublicRepository("https://github.com/acme/demo", {
+    fetchImpl: async () => ++calls === 1 ? metadata() : new Response(null, {
+      status: 302, headers: { location: "https://codeload.github.com/acme/demo/legacy.zip/main" },
+    }),
+  }), { status: 502 });
+  assert.equal(calls, 4);
+});
+
 test("rejects archive sizes from headers and streamed bytes", async () => {
   for (const response of [
     new Response("x", { headers: { "content-length": String(MAX_GITHUB_ARCHIVE + 1) } }),
@@ -73,4 +93,20 @@ test("reports GitHub rate limits", async () => {
     downloadPublicRepository("https://github.com/acme/demo", { fetchImpl: async () => new Response(null, { status: 403 }) }),
     { status: 429 }
   );
+});
+
+test("bounds metadata and times out a stalled GitHub response", async () => {
+  await assert.rejects(downloadPublicRepository("https://github.com/acme/demo", {
+    fetchImpl: async () => new Response("x", { headers: { "content-length": String(1024 * 1024 + 1) } }),
+  }), { status: 413 });
+  await assert.rejects(downloadPublicRepository("https://github.com/acme/demo", {
+    timeoutMs: 10,
+    fetchImpl: async (_url, { signal }) => new Promise((resolve, reject) => {
+      const keepAlive = setTimeout(() => resolve(new Response(null)), 100);
+      signal.addEventListener("abort", () => {
+        clearTimeout(keepAlive);
+        reject(signal.reason);
+      }, { once: true });
+    }),
+  }), { status: 504 });
 });

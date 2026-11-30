@@ -176,7 +176,7 @@ function isTemporaryError(error) {
   );
 }
 
-async function withRetry(operation) {
+async function withRetry(operation, wait = sleep) {
   for (
     let attempt = 1;
     attempt <= MAX_RETRIES;
@@ -202,7 +202,7 @@ async function withRetry(operation) {
         `after ${delay}ms`
       );
 
-      await sleep(delay);
+      await wait(delay);
     }
   }
 }
@@ -269,20 +269,22 @@ function buildPartialResult(
 
 export async function runSecurityAgent(
   finding,
-  sources
+  sources,
+  { generateContent, wait = sleep } = {}
 ) {
-  if (!process.env.GEMINI_API_KEY) {
+  if (!generateContent && !process.env.GEMINI_API_KEY) {
     throw new Error(
       "Gemini API key is missing."
     );
   }
 
-  const ai = new GoogleGenAI({
+  const ai = generateContent ? null : new GoogleGenAI({
     apiKey: process.env.GEMINI_API_KEY,
     httpOptions: {
       timeout: REQUEST_TIMEOUT,
     },
   });
+  const requestModel = generateContent || ((request) => ai.models.generateContent(request));
 
   // -------------------------------------------
   // 7. INITIAL CONVERSATION
@@ -495,7 +497,7 @@ the evidence collected through the tools.
       // ---------------------------------------
 
       const response = await withRetry(() =>
-        ai.models.generateContent({
+        requestModel({
           model: MODEL,
           contents: history,
           config: {
@@ -514,7 +516,7 @@ the evidence collected through the tools.
             temperature: 0.2,
             maxOutputTokens: 1400,
           },
-        })
+        }), wait
       );
 
       const calls = response.functionCalls || [];
@@ -644,7 +646,7 @@ the evidence collected through the tools.
     });
 
     const finalResponse = await withRetry(() =>
-      ai.models.generateContent({
+      requestModel({
         model: MODEL,
         contents: history,
         config: {
@@ -652,7 +654,7 @@ the evidence collected through the tools.
           temperature: 0.2,
           maxOutputTokens: 1600,
         },
-      })
+      }), wait
     );
 
     const analysis =

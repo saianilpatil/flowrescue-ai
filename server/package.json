@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "main": "index.js",
   "scripts": {
-    "test": "node --test github.test.js fix.test.js patch.test.js",
+    "test": "node --test github.test.js fix.test.js patch.test.js e2e.test.js",
     "dev": "node --watch index.js"
   },
   "keywords": [],

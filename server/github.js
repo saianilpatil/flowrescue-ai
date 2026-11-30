@@ -60,17 +60,19 @@ async function readBounded(response, maxBytes, label) {
   return Buffer.concat(chunks, size);
 }
 
-function checkDownloadUrl(url, first) {
+function checkDownloadUrl(url, first, owner, repo) {
   if (url.protocol !== "https:" || url.port || url.username || url.password ||
       url.search || url.hash ||
-      url.hostname !== (first ? "api.github.com" : "codeload.github.com")) {
+      url.hostname !== (first ? "api.github.com" : "codeload.github.com") ||
+      (!first && !url.pathname.toLowerCase().startsWith(`/${owner}/${repo}/`.toLowerCase()))) {
     throw new GitHubImportError("GitHub returned an unsafe archive redirect.", 502);
   }
 }
 
-export async function downloadPublicRepository(input, { fetchImpl = fetch } = {}) {
+export async function downloadPublicRepository(input, { fetchImpl = fetch, timeoutMs = DOWNLOAD_TIMEOUT_MS } = {}) {
   const parsed = parseRepositoryUrl(input);
-  const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
+  const signal = AbortSignal.timeout(Math.min(DOWNLOAD_TIMEOUT_MS,
+    Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DOWNLOAD_TIMEOUT_MS));
   const headers = {
     Accept: "application/vnd.github+json",
     "User-Agent": "FlowRescue-AI",
@@ -98,7 +100,7 @@ export async function downloadPublicRepository(input, { fetchImpl = fetch } = {}
 
     let archiveUrl = new URL(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}/zipball/${encodeURIComponent(metadata.default_branch)}`);
     for (let redirect = 0; redirect < 3; redirect++) {
-      checkDownloadUrl(archiveUrl, redirect === 0);
+      checkDownloadUrl(archiveUrl, redirect === 0, parsed.owner, parsed.repo);
       const response = await fetchImpl(archiveUrl, {
         headers, redirect: "manual", signal,
       });
@@ -106,7 +108,7 @@ export async function downloadPublicRepository(input, { fetchImpl = fetch } = {}
         const location = response.headers.get("location");
         if (!location) throw new GitHubImportError("GitHub archive redirect is missing.", 502);
         archiveUrl = new URL(location, archiveUrl);
-        checkDownloadUrl(archiveUrl, false);
+        checkDownloadUrl(archiveUrl, false, parsed.owner, parsed.repo);
         await response.body?.cancel();
         continue;
       }
