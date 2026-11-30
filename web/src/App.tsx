@@ -62,6 +62,8 @@ type AgentResult = {
 
 function App() {
   const [file, setFile] = useState<File | null>(null);
+  const [sourceMode, setSourceMode] = useState<"zip" | "github">("zip");
+  const [repositoryUrl, setRepositoryUrl] = useState("");
   const [error, setError] = useState("");
   const [dragging, setDragging] = useState(false);
 
@@ -83,6 +85,29 @@ function App() {
 
   const busy = scanning || investigating || agentRunning;
 
+  function resetReports() {
+    setError("");
+    setResult(null);
+    setInvestigation(null);
+    setAgentResult(null);
+  }
+
+  function projectRequest() {
+    if (sourceMode === "github") {
+      return {
+        prefix: "/api/github",
+        options: {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ repositoryUrl: repositoryUrl.trim() }),
+        },
+      };
+    }
+    const formData = new FormData();
+    formData.append("project", file!);
+    return { prefix: "/api", options: { method: "POST", body: formData } };
+  }
+
   // -------------------------------------------
   // 1. SELECT PROJECT FILE
   // -------------------------------------------
@@ -90,10 +115,7 @@ function App() {
   function selectFile(selected?: File) {
     if (busy) return;
 
-    setError("");
-    setResult(null);
-    setInvestigation(null);
-    setAgentResult(null);
+    resetReports();
     setFile(null);
     setDragging(false);
 
@@ -135,24 +157,16 @@ function App() {
   // -------------------------------------------
 
   async function scanProject() {
-    if (!file || busy) return;
+    if ((sourceMode === "zip" ? !file : !repositoryUrl.trim()) || busy) return;
 
     setScanning(true);
-    setError("");
-    setResult(null);
-    setInvestigation(null);
-    setAgentResult(null);
-
-    const formData = new FormData();
-    formData.append("project", file);
+    resetReports();
+    const request = projectRequest();
 
     try {
       const response = await fetch(
-        `${API_URL}/api/scan`,
-        {
-          method: "POST",
-          body: formData,
-        }
+        `${API_URL}${request.prefix}/scan`,
+        request.options
       );
 
       const data = await response.json();
@@ -180,7 +194,7 @@ function App() {
   // -------------------------------------------
 
   async function investigateProject() {
-    if (!file || !result?.findings.length || busy) {
+    if (!result?.findings.length || busy) {
       return;
     }
 
@@ -188,16 +202,12 @@ function App() {
     setError("");
     setInvestigation(null);
 
-    const formData = new FormData();
-    formData.append("project", file);
+    const request = projectRequest();
 
     try {
       const response = await fetch(
-        `${API_URL}/api/investigate`,
-        {
-          method: "POST",
-          body: formData,
-        }
+        `${API_URL}${request.prefix}/investigate`,
+        request.options
       );
 
       const data = await response.json();
@@ -227,7 +237,7 @@ function App() {
   // -------------------------------------------
 
   async function runAutonomousInvestigation() {
-    if (!file || !result?.findings.length || busy) {
+    if (!result?.findings.length || busy) {
       return;
     }
 
@@ -235,16 +245,12 @@ function App() {
     setAgentResult(null);
     setError("");
 
-    const formData = new FormData();
-    formData.append("project", file);
+    const request = projectRequest();
 
     try {
       const response = await fetch(
-        `${API_URL}/api/agent/investigate`,
-        {
-          method: "POST",
-          body: formData,
-        }
+        `${API_URL}${request.prefix}/agent/investigate`,
+        request.options
       );
 
       const data = await response.json();
@@ -330,7 +336,20 @@ function App() {
           <p>Import your project to begin.</p>
         </div>
 
-        <div
+        <div className="source-tabs" aria-label="Project source">
+          <button type="button" className={sourceMode === "zip" ? "active" : ""}
+            disabled={busy} aria-pressed={sourceMode === "zip"}
+            onClick={() => { setSourceMode("zip"); resetReports(); }}>
+            ZIP upload
+          </button>
+          <button type="button" className={sourceMode === "github" ? "active" : ""}
+            disabled={busy} aria-pressed={sourceMode === "github"}
+            onClick={() => { setSourceMode("github"); resetReports(); }}>
+            Public GitHub URL
+          </button>
+        </div>
+
+        {sourceMode === "zip" ? <div
           className={`dropzone ${
             dragging ? "dragging" : ""
           }`}
@@ -364,9 +383,16 @@ function App() {
           <span className="file-hint">
             ZIP format · Maximum 25 MB
           </span>
-        </div>
+        </div> : <div className="github-source">
+          <label htmlFor="repository-url">Public repository URL</label>
+          <input id="repository-url" type="url" inputMode="url"
+            placeholder="https://github.com/owner/repo"
+            value={repositoryUrl} disabled={busy}
+            onChange={(event) => { setRepositoryUrl(event.target.value); resetReports(); }} />
+          <span className="file-hint">Default branch · Public repositories · Maximum 25 MB archive</span>
+        </div>}
 
-        {file && (
+        {sourceMode === "zip" && file && (
           <div className="file-selected">
             <span>📦 {file.name}</span>
             <span>
@@ -378,7 +404,7 @@ function App() {
         <button
           className="scan-button"
           onClick={scanProject}
-          disabled={!file || busy}
+          disabled={(sourceMode === "zip" ? !file : !repositoryUrl.trim()) || busy}
         >
           {scanning
             ? "Scanning project..."
@@ -386,8 +412,8 @@ function App() {
         </button>
 
         <p className="security-note">
-          Local prototype. Use synthetic code only.
-          Scanning uses Semgrep static analysis.
+          Local prototype. Scanning uses Semgrep static analysis.
+          Repository code is read only and never executed.
         </p>
       </section>
 

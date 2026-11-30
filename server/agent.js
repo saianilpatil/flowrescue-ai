@@ -34,7 +34,7 @@ const tools = [
     name: "list_project_files",
     description:
       "List JavaScript and TypeScript source files " +
-      "in the uploaded project.",
+      "in the imported project.",
     parametersJsonSchema: {
       type: "object",
       properties: {},
@@ -45,7 +45,7 @@ const tools = [
     name: "read_project_file",
     description:
       "Read a limited range of lines from an " +
-      "uploaded source file to investigate " +
+      "imported source file to investigate " +
       "imports, exports, function calls, or " +
       "security findings.",
     parametersJsonSchema: {

@@ -14,13 +14,14 @@ import { fileURLToPath } from "node:url";
 
 import { investigateFinding } from "./investigator.js";
 import { runSecurityAgent } from "./agent.js";
+import { downloadPublicRepository, GitHubImportError } from "./github.js";
 
 // -------------------------------------------
 // 1. SERVER CONFIGURATION
 // -------------------------------------------
 
 const app = express();
-const PORT = 3001;
+const PORT = Number(process.env.PORT || 3001);
 const MB = 1024 * 1024;
 
 // Increased limits for larger source-code projects.
@@ -42,6 +43,7 @@ app.use(
     origin: "http://localhost:5173",
   })
 );
+app.use("/api/github", express.json({ limit: "1kb" }));
 
 // -------------------------------------------
 // 2. FILE UPLOAD CONFIGURATION
@@ -331,41 +333,48 @@ async function scanWithSemgrep(sources) {
 }
 
 // -------------------------------------------
-// 7. SHARED UPLOAD + SCAN HELPER
+// 7. SHARED PROJECT + SCAN HELPER
 // -------------------------------------------
 
-// Keeps the same validation rules across all three endpoints.
-function withUploadedProject(handler) {
-  return (req, res) => {
-    upload(req, res, async (uploadError) => {
-      if (uploadError) {
-        return res.status(400).json({
-          error: uploadError.message,
-        });
+// Both sources use the same bounded ZIP inspection and Semgrep scanner.
+function withProject(handler, github = false) {
+  return async (req, res) => {
+    let buffer;
+    let project;
+    try {
+      if (github) {
+        if (req.is("application/json") !== "application/json") {
+          return res.status(415).json({ error: "Send a JSON body with a repositoryUrl." });
+        }
+        ({ buffer, project } = await downloadPublicRepository(req.body?.repositoryUrl));
+      } else {
+        await new Promise((resolve, reject) => upload(req, res, (error) => error ? reject(error) : resolve()));
+        if (!req.file) {
+          return res.status(400).json({ error: "Upload a ZIP using the 'project' field." });
+        }
+        buffer = req.file.buffer;
+        project = req.file.originalname;
       }
-
-      if (!req.file) {
-        return res.status(400).json({
-          error: "Upload a ZIP using the 'project' field.",
-        });
+    } catch (error) {
+      if (error instanceof GitHubImportError) {
+        return res.status(error.status).json({ error: error.message });
       }
+      return res.status(400).json({ error: error?.message || "Invalid project upload." });
+    }
 
-      let inspection;
-      try {
-        inspection = await inspectProject(req.file.buffer);
-      } catch (error) {
-        return res.status(400).json({
-          error:
-            error instanceof Error
-              ? error.message
-              : "Invalid ZIP archive.",
-        });
-      }
+    let inspection;
+    try {
+      inspection = await inspectProject(buffer);
+    } catch (error) {
+      return res.status(400).json({
+        error: error instanceof Error ? error.message : "Invalid ZIP archive.",
+      });
+    }
 
-      try {
-        const scan = await scanWithSemgrep(inspection.sources);
-        await handler(req, res, inspection, scan);
-      } catch (error) {
+    try {
+      const scan = await scanWithSemgrep(inspection.sources);
+      await handler(req, res, inspection, scan, project);
+    } catch (error) {
         console.error("FlowRescue request failed:", error);
 
         if (res.headersSent) return;
@@ -389,8 +398,7 @@ function withUploadedProject(handler) {
         return res.status(500).json({
           error: "Request failed. Check backend logs.",
         });
-      }
-    });
+    }
   };
 }
 
@@ -410,10 +418,10 @@ app.get("/health", (_req, res) => {
 // -------------------------------------------
 
 app.post(
-  "/api/scan",
-  withUploadedProject(async (req, res, _inspection, scan) => {
+  ["/api/scan", "/api/github/scan"],
+  (req, res, next) => withProject(async (_req, res, _inspection, scan, project) => {
     return res.json({
-      project: req.file.originalname,
+      project,
       filesScanned: scan.filesScanned,
       findings: scan.findings,
       engine: "semgrep-local",
@@ -421,7 +429,7 @@ app.post(
         "Static analysis findings require verification. " +
         "This is not a complete security audit.",
     });
-  })
+  }, req.path.startsWith("/api/github/"))(req, res, next)
 );
 
 // -------------------------------------------
@@ -429,8 +437,8 @@ app.post(
 // -------------------------------------------
 
 app.post(
-  "/api/investigate",
-  withUploadedProject(async (req, res, inspection, scan) => {
+  ["/api/investigate", "/api/github/investigate"],
+  (req, res, next) => withProject(async (_req, res, inspection, scan, project) => {
     if (!process.env.GEMINI_API_KEY) {
       return res.status(503).json({
         error: "Gemini API is not configured.",
@@ -439,7 +447,7 @@ app.post(
 
     if (scan.findings.length === 0) {
       return res.json({
-        project: req.file.originalname,
+        project,
         finding: null,
         analysis: null,
         message: "No findings to investigate.",
@@ -454,7 +462,7 @@ app.post(
     );
 
     return res.json({
-      project: req.file.originalname,
+      project,
       finding,
       analysis,
       model: process.env.GEMINI_MODEL,
@@ -462,7 +470,7 @@ app.post(
         "AI-generated security analysis may be inaccurate. " +
         "Verify findings before making code changes.",
     });
-  })
+  }, req.path.startsWith("/api/github/"))(req, res, next)
 );
 
 // -------------------------------------------
@@ -470,11 +478,11 @@ app.post(
 // -------------------------------------------
 
 app.post(
-  "/api/agent/investigate",
-  withUploadedProject(async (req, res, inspection, scan) => {
+  ["/api/agent/investigate", "/api/github/agent/investigate"],
+  (req, res, next) => withProject(async (_req, res, inspection, scan, project) => {
     if (scan.findings.length === 0) {
       return res.json({
-        project: req.file.originalname,
+        project,
         filesScanned: scan.filesScanned,
         finding: null,
         analysis: null,
@@ -497,16 +505,16 @@ app.post(
     );
 
     return res.json({
-      project: req.file.originalname,
+      project,
       filesScanned: scan.filesScanned,
       finding,
       ...agentResult,
       engine: "semgrep-gemini-read-only-agent",
       disclaimer:
         "AI-generated assessments require human verification. " +
-        "The agent cannot modify or execute uploaded code.",
+        "The agent cannot modify or execute imported code.",
     });
-  })
+  }, req.path.startsWith("/api/github/"))(req, res, next)
 );
 
 // -------------------------------------------
