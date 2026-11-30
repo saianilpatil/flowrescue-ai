@@ -2,6 +2,8 @@
 
 **A security investigation workspace for the Homingo Hack Days Agents track.** FlowRescue AI scans JavaScript and TypeScript projects for potential security issues, then lets a read-only Gemini agent investigate findings across related files and propose reviewable repairs. Human reviewers can approve individual edits for an isolated Semgrep re-scan.
 
+**Release scope:** The scheduled, access-controlled ZIP repair demo completed on staging. Public GitHub scanning and read-only investigation also completed, but a safe live GitHub repair has **not** been reliably demonstrated. Semgrep finding disappearance is a scanner observation, not proof that a repair is secure. See the [three-minute pitch](docs/HACKATHON_SUBMISSION.md) and [judge demo runbook](docs/DEMO_RUNBOOK.md).
+
 ## The problem
 
 Static analysis can identify suspicious operations, but a finding alone rarely explains whether untrusted input reaches the operation or which other files matter. Developers need a short path from a scan result to an evidence-based investigation.
@@ -161,6 +163,8 @@ After the last review request, staging received no deliberate backend traffic fo
 cd server && npm test
 cd ../web && npm run build && npm run lint
 ```
+
+The final release preparation run passed **57 of 57 backend tests**, the frontend TypeScript/Vite build, and frontend lint. The backend suite includes the ZIP and mocked GitHub import pipelines with the real archive parser, API routes, validator, and Semgrep re-scan. The staging ZIP workflow was separately completed with live Gemini; the GitHub repair fallback was observed live as “No safe repair can be proposed.” No imported project code was executed.
 
 The server tests cover repository URL validation, redirect restrictions, download size and timeout limits, patch format, path and range checks, exact original-content matching, cross-file bundles, malformed model responses, model 503 errors, approval decisions, snapshot expiry, concurrent decision changes, conflicting edits, source preservation, same-rule finding identities, demo sessions, quotas, CORS, oversized uploads, and review ownership. Deterministic HTTP tests use scripted Gemini responses and a mocked public GitHub archive transport, while running the actual ZIP parser, agent tool loop, API routes, fix validator, and Semgrep scanner. They complete ZIP and GitHub flows through explicit approval and verification. These scripted tests do not establish live Gemini reliability. The public repository contains the synthetic `samples/multifile/` project for a GitHub import demonstration; that project is read, never executed.
 
