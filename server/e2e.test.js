@@ -12,6 +12,8 @@ import { downloadPublicRepository } from "./github.js";
 const description = {
   vulnerability: "Untrusted input reaches dynamic JavaScript execution.",
   explanation: "Convert the synthetic numeric input as data rather than code.",
+  intendedBehavior: "Return numeric data without evaluating executable source.",
+  assumptions: "This synthetic caller supplies decimal numeric text.",
   sideEffects: "Non numeric JavaScript expressions are no longer evaluated.",
   verification: "Review expected numeric inputs and reject code expressions.",
   limitations: "This synthetic repair needs human review for real callers.",
@@ -67,7 +69,8 @@ function scriptedFix(finding, sources, investigation, options) {
       return { text: JSON.stringify({ proposals: [{
         ...description, path: finding.file, startLine: finding.line,
         endLine: finding.line, original,
-        replacement: original.replace("eval(", "Number("),
+        replacement: original.includes('eval("(" + input + ")")')
+          ? "  return JSON.parse(input);" : original.replace("eval(", "Number("),
       }] }) };
     },
   });
@@ -89,7 +92,7 @@ async function postZip(base, path, buffer, name = "synthetic.zip") {
 }
 
 test("deterministic HTTP pipeline: ZIP and mocked public GitHub import through approval and Semgrep verification", async (t) => {
-  const archive = await readFile(new URL("../samples/demo.zip", import.meta.url));
+  const archive = await readFile(new URL("../samples/json-profile-demo.zip", import.meta.url));
   const originalServices = app.locals.services;
   const mockGitHubFetch = async (url) => {
     const address = String(url);
@@ -259,6 +262,74 @@ test("invalid, traversal, and symlink ZIP entries are rejected before scanning",
     await assert.rejects(inspectProject(await readFile(join(dir, "symlink.zip"))), /symlinks are not supported/);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("JSON-only synthetic demo completes ZIP proposal, approval, verification, and discard", async () => {
+  const archive = await readFile(new URL("../samples/json-profile-demo.zip", import.meta.url));
+  const originalServices = app.locals.services;
+  app.locals.services = { ...originalServices, hasModel: true,
+    runSecurityAgent: scriptedAgent,
+    generateFixProposal: (finding, sources, analysis, options) => generateFixProposal(
+      finding, sources, analysis, { ...options, generateContent: async () => {
+        const source = sources.find((item) => item.name === finding.file);
+        const original = source.content.split("\n")[finding.line - 1];
+        return { text: JSON.stringify({ proposals: [{ ...description,
+          intendedBehavior: "Parse JSON text into the corresponding object.",
+          assumptions: "The documented caller accepts JSON text only.",
+          sideEffects: "JavaScript expressions outside JSON are rejected.",
+          path: finding.file, startLine: finding.line, endLine: finding.line,
+          original, replacement: "  return JSON.parse(input);",
+        }], noSafeRepairReason: "" }) };
+      } }),
+  };
+  const server = app.listen(0, "127.0.0.1");
+  try {
+    await new Promise((resolve) => server.once("listening", resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const scan = await postZip(base, "/api/scan", archive);
+    assert.equal(scan.status, 200);
+    assert.equal(scan.body.findings.length, 1);
+    const fix = await postZip(base, "/api/fix/propose", archive);
+    assert.equal(fix.status, 200);
+    assert.equal(fix.body.proposals.length, 1);
+    assert.match(fix.body.proposals[0].diff, /JSON\.parse\(input\)/);
+    const { snapshotId } = fix.body;
+    assert.equal((await postJson(base, "/api/patch/decision", { snapshotId,
+      proposalId: fix.body.proposals[0].id, decision: "approved" })).status, 200);
+    const verification = await postJson(base, "/api/patch/verify", { snapshotId });
+    assert.equal(verification.status, 200);
+    assert.equal(verification.body.beforeCount, 1);
+    assert.equal(verification.body.afterCount, 0);
+    assert.equal((await postJson(base, "/api/patch/discard", { snapshotId })).status, 200);
+    assert.match((await inspectProject(archive)).sources.find((item) =>
+      item.name === "parse-profile.js").content, /eval\(/);
+  } finally {
+    await new Promise((resolve) => server.close((error) => resolve(error)));
+    app.locals.services = originalServices;
+  }
+});
+
+test("no-safe model response creates no review snapshot", async () => {
+  const archive = await readFile(new URL("../samples/json-profile-demo.zip", import.meta.url));
+  const originalServices = app.locals.services;
+  app.locals.services = { ...originalServices, hasModel: true,
+    runSecurityAgent: scriptedAgent,
+    generateFixProposal: async () => ({ proposals: [],
+      noSafeRepairReason: "The intended input grammar cannot be established safely." }),
+  };
+  const server = app.listen(0, "127.0.0.1");
+  try {
+    await new Promise((resolve) => server.once("listening", resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const result = await postZip(base, "/api/fix/propose", archive);
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body.proposals, []);
+    assert.equal(result.body.snapshotId, undefined);
+    assert.match(result.body.noSafeRepairReason, /grammar/);
+  } finally {
+    await new Promise((resolve) => server.close((error) => resolve(error)));
+    app.locals.services = originalServices;
   }
 });
 

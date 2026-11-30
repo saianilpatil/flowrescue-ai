@@ -56,8 +56,8 @@ test("HTTP access gate, CORS, body limits, rejected uploads, and review ownershi
   const originalSecurity = app.locals.security;
   const originalServices = app.locals.services;
   const originalGates = app.locals.gates;
-  const archive = await readFile(new URL("../samples/demo.zip", import.meta.url));
-  const finding = { rule: "rules.unsafe-eval", file: "demo.js", line: 2,
+  const archive = await readFile(new URL("../samples/json-profile-demo.zip", import.meta.url));
+  const finding = { rule: "rules.unsafe-eval", file: "parse-profile.js", line: 3,
     severity: "high", description: "synthetic eval", status: "potential_issue" };
   app.locals.security = createDemoSecurity({ accessCode: CODE });
   app.locals.services = {
@@ -65,12 +65,15 @@ test("HTTP access gate, CORS, body limits, rejected uploads, and review ownershi
     hasModel: true,
     scanWithSemgrep: async () => ({ filesScanned: 1, findings: [finding] }),
     runSecurityAgent: async () => ({ status: "complete", analysis: "Synthetic investigation.",
-      steps: [{ tool: "read_project_file", path: "demo.js", success: true }], model: "scripted" }),
+      steps: [{ tool: "read_project_file", path: "parse-profile.js", success: true }], model: "scripted" }),
     generateFixProposal: async (selected, sources) => validateFixBundle({ proposals: [{
-      path: "demo.js", startLine: 2, endLine: 2, original: "eval(userInput);",
-      replacement: "Number(userInput);", vulnerability: "Dynamic execution of input.",
-      explanation: "Convert numeric input without executing code.",
-      sideEffects: "Expressions other than numeric values change behavior.",
+      path: "parse-profile.js", startLine: 3, endLine: 3,
+      original: '  return eval("(" + input + ")");',
+      replacement: "  return JSON.parse(input);", vulnerability: "Dynamic execution of input.",
+      explanation: "Parse JSON data without executing JavaScript code.",
+      intendedBehavior: "Convert JSON text into the corresponding object.",
+      assumptions: "The synthetic caller supplies JSON text only.",
+      sideEffects: "JavaScript expressions outside JSON are rejected.",
       verification: "Review expected inputs and static scan output.",
       limitations: "Synthetic proposal requires human review.",
     }] }, selected, sources),

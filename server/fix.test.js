@@ -16,6 +16,8 @@ const valid = {
   replacement: "  return Number(input);",
   vulnerability: "Untrusted input reaches eval().",
   explanation: "Convert a numeric input without evaluating arbitrary JavaScript.",
+  intendedBehavior: "Accept numeric input as a number without executing source code.",
+  assumptions: "Callers intend numeric text rather than arbitrary expressions.",
   sideEffects: "Non-numeric expressions will no longer be accepted.",
   verification: "Test numeric inputs and reject arbitrary JavaScript expressions.",
   limitations: "This assumes only numeric inputs are intended; review callers.",
@@ -116,6 +118,63 @@ test("retries a rejected proposal and accepts a safe revision", async () => {
   });
   assert.equal(calls, 2);
   assert.equal(proposal.proposals[0].replacement, valid.replacement);
+});
+
+test("rejects a known arithmetic expression replaced by numeric coercion", () => {
+  const arithmeticFinding = { ...finding, file: "demo.js", line: 2 };
+  const arithmeticSources = [{ name: "demo.js", content:
+    'const userInput = "2+2";\neval(userInput);\n' }];
+  const proposal = { ...valid, path: "demo.js", startLine: 1, endLine: 2,
+    original: 'const userInput = "2+2";\neval(userInput);',
+    replacement: 'const userInput = "2+2";\nNumber(userInput);' };
+  assert.throws(() => validateFixProposal(proposal, arithmeticFinding, arithmeticSources),
+    { code: "arithmetic_behavior" });
+  assert.throws(() => validateFixProposal({ ...proposal,
+    replacement: 'Number("2+2");' }, arithmeticFinding, arithmeticSources),
+  { code: "arithmetic_behavior" });
+});
+
+test("accepts a validated no-safe-repair response without creating proposals", async () => {
+  const result = await generateFixProposal(finding, sources, "Investigation", {
+    generateContent: async () => ({ text: JSON.stringify({ proposals: [],
+      noSafeRepairReason: "The intended expression grammar is not specified by the project." }) }),
+  });
+  assert.deepEqual(result.proposals, []);
+  assert.match(result.noSafeRepairReason, /grammar/);
+  for (const response of [
+    { proposals: [], noSafeRepairReason: "short" },
+    { proposals: [], noSafeRepairReason: "A valid explanation.\rUnsafe header" },
+    { proposals: [valid], noSafeRepairReason: "Contradictory response." },
+    { proposals: [valid], noSafeRepairReason: 42 },
+  ]) {
+    await assert.rejects(generateFixProposal(finding, sources, "Investigation", {
+      generateContent: async () => ({ text: JSON.stringify(response) }),
+    }), { code: "shape" });
+  }
+});
+
+test("arithmetic behavior feedback permits one no-safe response", async () => {
+  const arithmeticFinding = { ...finding, file: "demo.js", line: 2 };
+  const arithmeticSources = [{ name: "demo.js", content:
+    'const userInput = "2+2";\neval(userInput);\n' }];
+  let calls = 0;
+  const result = await generateFixProposal(arithmeticFinding, arithmeticSources,
+    "The intended arithmetic grammar is unknown.", { generateContent: async (request) => {
+      calls++;
+      if (calls === 2) {
+        const feedback = JSON.parse(request.contents).validationFeedback;
+        assert.equal(feedback.code, "arithmetic_behavior");
+        assert.ok(!JSON.stringify(feedback).includes("userInput"));
+      }
+      return { text: JSON.stringify(calls === 1 ? { proposals: [{ ...valid,
+        path: "demo.js", startLine: 1, endLine: 2,
+        original: 'const userInput = "2+2";\neval(userInput);',
+        replacement: 'const userInput = "2+2";\nNumber(userInput);',
+      }], noSafeRepairReason: "" } : { proposals: [],
+        noSafeRepairReason: "The project does not define a bounded arithmetic grammar." }) };
+    } });
+  assert.equal(calls, 2);
+  assert.deepEqual(result.proposals, []);
 });
 
 test("accepts only resolvable new local, declared package, and Node imports", () => {

@@ -12,6 +12,8 @@ const sources = [
 const base = {
   vulnerability: "Untrusted input reaches dynamic execution.",
   explanation: "Parse numeric data without executing JavaScript.",
+  intendedBehavior: "Convert numeric text into a number without code execution.",
+  assumptions: "The caller supplies numeric text rather than expressions.",
   sideEffects: "Non numeric expressions will be rejected.",
   verification: "Check accepted numbers and rejected JavaScript expressions.",
   limitations: "Review callers and numeric input expectations.",

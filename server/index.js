@@ -667,6 +667,13 @@ app.post(
     const bundle = await req.app.locals.gates.ai.run(() =>
       req.app.locals.services.generateFixProposal(finding, inspection.sources,
         investigation.analysis, { allowedPaths }));
+    if (bundle.noSafeRepairReason) {
+      return res.json({ project, finding, proposals: [],
+        noSafeRepairReason: bundle.noSafeRepairReason,
+        investigation: { status: investigation.status, analysis: investigation.analysis,
+          steps: investigation.steps, model: investigation.model },
+        disclaimer: "No patch was proposed or applied. Human review of the finding is still required." });
+    }
     const review = patchReviews.create({
       sources: inspection.sources,
       findings: scan.findings,

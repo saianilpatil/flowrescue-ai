@@ -72,6 +72,8 @@ type FixProposal = {
   diff: string;
   vulnerability: string;
   explanation: string;
+  intendedBehavior: string;
+  assumptions: string;
   sideEffects: string;
   verification: string;
   limitations: string;
@@ -123,6 +125,7 @@ function App() {
   const [selectedFindingIndex, setSelectedFindingIndex] = useState(0);
   const [proposing, setProposing] = useState(false);
   const [fixProposals, setFixProposals] = useState<FixProposal[]>([]);
+  const [noSafeRepairReason, setNoSafeRepairReason] = useState("");
   const [snapshotId, setSnapshotId] = useState("");
   const [decisions, setDecisions] = useState<Record<string, "pending" | "approved" | "rejected">>({});
   const [verification, setVerification] = useState<PatchVerification | null>(null);
@@ -195,6 +198,7 @@ function App() {
     setInvestigation(null);
     setAgentResult(null);
     setFixProposals([]);
+    setNoSafeRepairReason("");
     setSnapshotId("");
     setDecisions({});
     setVerification(null);
@@ -403,6 +407,7 @@ function App() {
     releaseSnapshot(snapshotId);
     setProposing(true);
     setFixProposals([]);
+    setNoSafeRepairReason("");
     setSnapshotId("");
     setDecisions({});
     setVerification(null);
@@ -419,6 +424,17 @@ function App() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Fix proposal failed.");
       const proposals = data.proposals;
+      if (Array.isArray(proposals) && proposals.length === 0 &&
+          typeof data.noSafeRepairReason === "string" &&
+          data.noSafeRepairReason.trim().length >= 12 && data.noSafeRepairReason.length <= 500 &&
+          !data.snapshotId) {
+        setNoSafeRepairReason(data.noSafeRepairReason);
+        if (data.investigation?.status === "complete" && Array.isArray(data.investigation.steps)) {
+          setAgentResult({ project: data.project, finding: data.finding,
+            ...data.investigation } as AgentResult);
+        }
+        return;
+      }
       if (!Array.isArray(proposals) || proposals.length < 1 || proposals.length > 3 ||
           !proposals.some((item) => item?.path === result.findings[selectedFindingIndex]?.file) ||
           new Set(proposals.map((item) => item?.path)).size !== proposals.length ||
@@ -430,6 +446,8 @@ function App() {
             typeof proposal.diff !== "string" ||
             typeof proposal.vulnerability !== "string" ||
             typeof proposal.explanation !== "string" ||
+            typeof proposal.intendedBehavior !== "string" ||
+            typeof proposal.assumptions !== "string" ||
             typeof proposal.sideEffects !== "string" ||
             typeof proposal.verification !== "string" ||
             typeof proposal.limitations !== "string" ||
@@ -776,6 +794,7 @@ function App() {
                   setInvestigation(null);
                   setAgentResult(null);
                   setFixProposals([]);
+                  setNoSafeRepairReason("");
                   setSnapshotId("");
                   setDecisions({});
                   setVerification(null);
@@ -1009,6 +1028,10 @@ function App() {
               {proposing && <p className="security-note" role="status">
                 Gemini is investigating the finding and preparing a patch for review.
               </p>}
+              {noSafeRepairReason && <p className="agent-warning" role="status">
+                <strong>No safe repair can be proposed:</strong> {noSafeRepairReason}
+                {" "}No patch was created; review this finding manually.
+              </p>}
             </div>
           )}
 
@@ -1041,6 +1064,8 @@ function App() {
                   line.startsWith("@@") ? "diff-hunk" : ""} key={index}>{line}{"\n"}</span>
               ))}</code></pre>
               <h4>Why this change</h4><p>{fixProposal.explanation}</p>
+              <h4>Intended behavior</h4><p>{fixProposal.intendedBehavior}</p>
+              <h4>Assumptions</h4><p>{fixProposal.assumptions}</p>
               <h4>Possible side effects</h4><p>{fixProposal.sideEffects}</p>
               <h4>Recommended verification</h4><p>{fixProposal.verification}</p>
               <p className="agent-warning"><strong>Confidence limits:</strong> {fixProposal.limitations} Approval permits only an isolated Semgrep re-scan.</p>
