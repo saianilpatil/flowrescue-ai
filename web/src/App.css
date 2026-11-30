@@ -376,6 +376,14 @@
 .patch-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
 .patch-actions .upload-button { border: 0; margin: 0; }
 .patch-actions span { color: #99f6e4; font-size: 13px; }
+.review-button { border: 1px solid #486275; border-radius: 8px; padding: 10px 15px; background: #18303b; color: #e2e8f0; font: inherit; cursor: pointer; }
+.review-button.approve { border-color: #3b9c78; color: #a7f3d0; }
+.review-button.reject { border-color: #9b6262; color: #fecaca; }
+.review-button:disabled { opacity: .55; cursor: not-allowed; }
+.review-status strong { text-transform: capitalize; color: #99f6e4; }
+.patch-review { margin-top: 22px; }
+.patch-review p { color: #cbd5e1; line-height: 1.6; }
+.verification-results { margin-top: 20px; border-top: 1px solid #35465b; padding-top: 16px; }
 .diff-view .diff-add { color: #86efac; background: #123429; display: inline-block; min-width: 100%; }
 .diff-view .diff-remove { color: #fca5a5; background: #3c2029; display: inline-block; min-width: 100%; }
 .diff-view .diff-hunk { color: #93c5fd; }

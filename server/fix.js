@@ -39,7 +39,7 @@ export class ProposalValidationError extends Error {
   }
 }
 
-function safePath(path) {
+export function safePath(path) {
   return typeof path === "string" && path.length <= 300 &&
     /^[A-Za-z0-9._/-]+$/.test(path) && !path.startsWith("/") &&
     path.split("/").every((part) => part && part !== "." && part !== "..");

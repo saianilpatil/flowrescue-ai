@@ -9,13 +9,14 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, extname, join } from "node:path";
+import { basename, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { investigateFinding } from "./investigator.js";
 import { runSecurityAgent } from "./agent.js";
 import { downloadPublicRepository, GitHubImportError } from "./github.js";
 import { generateFixProposal, ProposalValidationError } from "./fix.js";
+import { createPatchReviewStore, PatchReviewError } from "./patch.js";
 
 // -------------------------------------------
 // 1. SERVER CONFIGURATION
@@ -45,6 +46,8 @@ app.use(
   })
 );
 app.use("/api/github", express.json({ limit: "1kb" }));
+app.use("/api/patch", express.json({ limit: "2kb" }));
+const patchReviews = createPatchReviewStore();
 
 // -------------------------------------------
 // 2. FILE UPLOAD CONFIGURATION
@@ -144,6 +147,7 @@ async function inspectProject(buffer) {
     let finished = false;
 
     const sources = [];
+    const sourceNames = new Set();
 
     function fail(error) {
       if (finished) return;
@@ -229,6 +233,11 @@ async function inspectProject(buffer) {
         }
 
         const content = await readEntry(zip, entry);
+
+        if (sourceNames.has(path)) {
+          throw new Error("Duplicate source path in ZIP archive.");
+        }
+        sourceNames.add(path);
 
         sources.push({
           name: path,
@@ -383,6 +392,9 @@ function withProject(handler, github = false) {
       const finding = scan.findings[Number(rawIndex ?? 0)] ?? null;
       await handler(req, res, inspection, scan, project, finding);
     } catch (error) {
+        if (error instanceof PatchReviewError) {
+          return res.status(error.status).json({ error: error.message });
+        }
         if (error instanceof ProposalValidationError) {
           return res.status(422).json({ error: error.message, code: error.code });
         }
@@ -544,26 +556,74 @@ app.post(
       .filter((step) => step.success && step.tool === "read_project_file" && typeof step.path === "string")
       .map((step) => step.path);
     const bundle = await generateFixProposal(finding, inspection.sources, investigation.analysis, { allowedPaths });
+    const review = patchReviews.create({
+      sources: inspection.sources,
+      findings: scan.findings,
+      finding,
+      proposals: bundle.proposals,
+    });
     return res.json({
       project,
       finding,
-      proposal: bundle.proposals.find((item) => item.path === finding.file),
-      proposals: bundle.proposals,
+      proposal: review.proposals.find((item) => item.path === finding.file),
+      proposals: review.proposals,
+      snapshotId: review.snapshotId,
+      snapshotExpiresAt: review.expiresAt,
       investigation: {
         status: investigation.status,
         analysis: investigation.analysis,
         steps: investigation.steps,
         model: investigation.model,
       },
-      disclaimer: "AI-generated fix proposal. Review behavior and verify before applying it manually.",
+      disclaimer: "AI-generated fix proposal. Only explicitly approved changes can be tested in an isolated snapshot.",
     });
   }, req.path.startsWith("/api/github/"))(req, res, next)
 );
+
+function patchRoute(operation) {
+  return async (req, res) => {
+    try {
+      if (req.is("application/json") !== "application/json" ||
+          !req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+        throw new PatchReviewError("Send a JSON patch review request.");
+      }
+      const result = await operation(req.body);
+      res.json(result);
+    } catch (error) {
+      if (error instanceof PatchReviewError) {
+        return res.status(error.status).json({ error: error.message });
+      }
+      if (error instanceof ProposalValidationError) {
+        return res.status(422).json({ error: error.message, code: error.code });
+      }
+      console.error("Patch verification failed:", error?.name || "Error");
+      res.status(503).json({ error: "Patch verification failed. The original source is unchanged." });
+    }
+  };
+}
+
+app.post("/api/patch/decision", patchRoute((body) => patchReviews.decide(body)));
+app.post("/api/patch/verify", patchRoute((body) =>
+  patchReviews.verify({ snapshotId: body.snapshotId, scan: scanWithSemgrep })));
+app.post("/api/patch/discard", patchRoute((body) => patchReviews.discard(body)));
+
+// Keep malformed request bodies out of logs and API responses.
+app.use((error, _req, res, _next) => {
+  if (error?.type === "entity.parse.failed" || error?.type === "entity.too.large") {
+    return res.status(error.status || 400).json({ error: "Invalid or oversized JSON request." });
+  }
+  console.error("Request handling failed:", error?.name || "Error");
+  res.status(500).json({ error: "Request failed." });
+});
 
 // -------------------------------------------
 // 12. START SERVER
 // -------------------------------------------
 
-app.listen(PORT, "127.0.0.1", () => {
-  console.log(`FlowRescue API running on port ${PORT}`);
-});
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  app.listen(PORT, "127.0.0.1", () => {
+    console.log(`FlowRescue API running on port ${PORT}`);
+  });
+}
+
+export { app, scanWithSemgrep };

@@ -57,6 +57,7 @@ type AgentResult = {
 };
 
 type FixProposal = {
+  id: string;
   path: string;
   startLine: number;
   endLine: number;
@@ -69,6 +70,16 @@ type FixProposal = {
   verification: string;
   limitations: string;
   model: string;
+};
+
+type PatchVerification = {
+  application: { path: string; original: string; replacement: string }[];
+  beforeCount: number;
+  afterCount: number;
+  resolved: Finding[];
+  remaining: { before: Finding; after: Finding }[];
+  newlyIntroduced: Finding[];
+  warning: string;
 };
 
 // -------------------------------------------
@@ -100,17 +111,33 @@ function App() {
   const [selectedFindingIndex, setSelectedFindingIndex] = useState(0);
   const [proposing, setProposing] = useState(false);
   const [fixProposals, setFixProposals] = useState<FixProposal[]>([]);
+  const [snapshotId, setSnapshotId] = useState("");
+  const [decisions, setDecisions] = useState<Record<string, "pending" | "approved" | "rejected">>({});
+  const [verification, setVerification] = useState<PatchVerification | null>(null);
+  const [patchBusy, setPatchBusy] = useState(false);
   const [copyStatus, setCopyStatus] = useState("");
   const [copiedPath, setCopiedPath] = useState("");
 
-  const busy = scanning || investigating || agentRunning || proposing;
+  const busy = scanning || investigating || agentRunning || proposing || patchBusy;
+
+  function releaseSnapshot(id: string) {
+    if (!id) return;
+    void fetch(`${API_URL}/api/patch/discard`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ snapshotId: id }),
+    }).catch(() => { /* Server expiry remains the fallback. */ });
+  }
 
   function resetReports() {
+    releaseSnapshot(snapshotId);
     setError("");
     setResult(null);
     setInvestigation(null);
     setAgentResult(null);
     setFixProposals([]);
+    setSnapshotId("");
+    setDecisions({});
+    setVerification(null);
     setCopyStatus("");
     setCopiedPath("");
     setSelectedFindingIndex(0);
@@ -309,8 +336,12 @@ function App() {
 
   async function proposeFix() {
     if (!result?.findings.length || busy) return;
+    releaseSnapshot(snapshotId);
     setProposing(true);
     setFixProposals([]);
+    setSnapshotId("");
+    setDecisions({});
+    setVerification(null);
     setCopyStatus("");
     setCopiedPath("");
     setError("");
@@ -326,7 +357,8 @@ function App() {
       if (!Array.isArray(proposals) || proposals.length < 1 || proposals.length > 3 ||
           !proposals.some((item) => item?.path === result.findings[selectedFindingIndex]?.file) ||
           new Set(proposals.map((item) => item?.path)).size !== proposals.length ||
-          proposals.some((proposal) => !proposal || typeof proposal.path !== "string" ||
+          proposals.some((proposal) => !proposal || typeof proposal.id !== "string" ||
+            typeof proposal.path !== "string" ||
             !Number.isInteger(proposal.startLine) || !Number.isInteger(proposal.endLine) ||
             typeof proposal.original !== "string" ||
             typeof proposal.replacement !== "string" ||
@@ -336,10 +368,13 @@ function App() {
             typeof proposal.sideEffects !== "string" ||
             typeof proposal.verification !== "string" ||
             typeof proposal.limitations !== "string" ||
-            !proposal.diff.startsWith(`--- a/${proposal.path}\n+++ b/${proposal.path}\n`))) {
+            !proposal.diff.startsWith(`--- a/${proposal.path}\n+++ b/${proposal.path}\n`)) ||
+          typeof data.snapshotId !== "string") {
         throw new Error("The fix proposal response was invalid.");
       }
       setFixProposals(proposals as FixProposal[]);
+      setSnapshotId(data.snapshotId);
+      setDecisions(Object.fromEntries(proposals.map((proposal) => [proposal.id, "pending"])));
       if (data.investigation?.status === "complete" &&
           Array.isArray(data.investigation.steps)) {
         setAgentResult({
@@ -363,6 +398,63 @@ function App() {
     } catch {
       setCopiedPath(proposal.path);
       setCopyStatus("Clipboard access failed. Select and copy the diff below.");
+    }
+  }
+
+  async function patchRequest(path: string, payload: object) {
+    const response = await fetch(`${API_URL}/api/patch/${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Patch review failed.");
+    return data;
+  }
+
+  async function decidePatch(proposalId: string, decision: "approved" | "rejected") {
+    if (!snapshotId || patchBusy) return;
+    setPatchBusy(true);
+    setError("");
+    try {
+      await patchRequest("decision", { snapshotId, proposalId, decision });
+      setDecisions((current) => ({ ...current, [proposalId]: decision }));
+      setVerification(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to record the decision.");
+    } finally {
+      setPatchBusy(false);
+    }
+  }
+
+  async function verifyPatch() {
+    if (!snapshotId || patchBusy) return;
+    setPatchBusy(true);
+    setError("");
+    setVerification(null);
+    try {
+      setVerification(await patchRequest("verify", { snapshotId }) as PatchVerification);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Verification failed. Original source is unchanged.");
+    } finally {
+      setPatchBusy(false);
+    }
+  }
+
+  async function discardPatch() {
+    if (!snapshotId || patchBusy) return;
+    setPatchBusy(true);
+    try {
+      await patchRequest("discard", { snapshotId });
+      setFixProposals([]);
+      setSnapshotId("");
+      setDecisions({});
+      setVerification(null);
+      setError("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to discard the snapshot.");
+    } finally {
+      setPatchBusy(false);
     }
   }
 
@@ -573,10 +665,14 @@ function App() {
               <label htmlFor="finding-select">Finding to investigate and repair</label>
               <select id="finding-select" value={selectedFindingIndex} disabled={busy}
                 onChange={(event) => {
+                  releaseSnapshot(snapshotId);
                   setSelectedFindingIndex(Number(event.target.value));
                   setInvestigation(null);
                   setAgentResult(null);
                   setFixProposals([]);
+                  setSnapshotId("");
+                  setDecisions({});
+                  setVerification(null);
                   setCopyStatus("");
                   setCopiedPath("");
                   setError("");
@@ -816,6 +912,7 @@ function App() {
                 <span className="ai-model-tag">{fixProposal.model || "Gemini AI"}</span>
               </div>
               <p className="result-subtitle">{fixProposal.path}, lines {fixProposal.startLine}–{fixProposal.endLine}</p>
+              <p className="review-status">Review status: <strong>{decisions[fixProposal.id] || "pending"}</strong></p>
               <h4>Vulnerability addressed</h4>
               <p>{fixProposal.vulnerability}</p>
               <div className="fix-comparison">
@@ -825,6 +922,10 @@ function App() {
               <h4>Reviewable diff</h4>
               <div className="patch-actions">
                 <button type="button" className="upload-button" onClick={() => copyPatch(fixProposal)}>Copy Patch</button>
+                <button type="button" className="review-button approve" disabled={patchBusy}
+                  onClick={() => decidePatch(fixProposal.id, "approved")}>Approve</button>
+                <button type="button" className="review-button reject" disabled={patchBusy}
+                  onClick={() => decidePatch(fixProposal.id, "rejected")}>Reject</button>
                 {copiedPath === fixProposal.path && copyStatus && <span role="status">{copyStatus}</span>}
               </div>
               <pre className="diff-view"><code>{fixProposal.diff.split("\n").map((line, index) => (
@@ -835,9 +936,38 @@ function App() {
               <h4>Why this change</h4><p>{fixProposal.explanation}</p>
               <h4>Possible side effects</h4><p>{fixProposal.sideEffects}</p>
               <h4>Recommended verification</h4><p>{fixProposal.verification}</p>
-              <p className="agent-warning"><strong>Confidence limits:</strong> {fixProposal.limitations} This proposal has not been applied or verified.</p>
+              <p className="agent-warning"><strong>Confidence limits:</strong> {fixProposal.limitations} Approval permits only an isolated Semgrep re-scan.</p>
             </section>
           ))}
+
+          {snapshotId && <section className="ai-report patch-review" aria-label="Patch Review and Verification">
+            <div className="ai-report-header"><h3>Patch Review &amp; Verification</h3></div>
+            <p>Review each file separately. Only approved edits are applied to a temporary snapshot; the uploaded ZIP and GitHub repository remain unchanged.</p>
+            <p>{fixProposals.filter((proposal) => decisions[proposal.id] === "approved").length} approved · {fixProposals.filter((proposal) => decisions[proposal.id] === "rejected").length} rejected · {fixProposals.filter((proposal) => decisions[proposal.id] === "pending").length} pending</p>
+            <div className="patch-actions">
+              <button type="button" className="scan-button" onClick={verifyPatch}
+                disabled={patchBusy || !fixProposals.some((proposal) => decisions[proposal.id] === "approved")}>
+                {patchBusy ? "Working..." : "Verify Approved Changes"}
+              </button>
+              <button type="button" className="review-button reject" onClick={discardPatch} disabled={patchBusy}>Discard Snapshot</button>
+            </div>
+            {verification && <div className="verification-results" role="status">
+              <h4>Isolated patch application</h4>
+              {verification.application.map((change, index) => <div key={`${change.path}-${index}`}>
+                <p>{change.path}: applied to snapshot</p>
+                <div className="fix-comparison">
+                  <div><h4>Original</h4><pre><code>{change.original}</code></pre></div>
+                  <div><h4>Patched</h4><pre><code>{change.replacement}</code></pre></div>
+                </div>
+              </div>)}
+              <h4>Semgrep findings: {verification.beforeCount} before → {verification.afterCount} after</h4>
+              <p>Disappeared: {verification.resolved.length} · Remaining: {verification.remaining.length} · Newly detected: {verification.newlyIntroduced.length}</p>
+              {verification.resolved.length > 0 && <div><h4>Disappeared findings</h4>{verification.resolved.map((item, index) => <p key={index}>{item.rule} · {item.file}:{item.line}</p>)}</div>}
+              {verification.remaining.length > 0 && <div><h4>Remaining findings</h4>{verification.remaining.map((item, index) => <p key={index}>{item.after.rule} · {item.after.file}:{item.after.line}</p>)}</div>}
+              {verification.newlyIntroduced.length > 0 && <div className="agent-warning"><h4>Newly detected findings</h4>{verification.newlyIntroduced.map((item, index) => <p key={index}>{item.rule} · {item.file}:{item.line}</p>)}</div>}
+              <p className="agent-warning">{verification.warning}</p>
+            </div>}
+          </section>}
 
           {/* SCANNER DISCLAIMER */}
 
