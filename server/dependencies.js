@@ -114,7 +114,10 @@ function nearestManifest(file, sourceMap) {
 function declaredPackage(specifier, file, sourceMap) {
   const name = specifier.startsWith("@")
     ? specifier.split("/").slice(0, 2).join("/") : specifier.split("/")[0];
-  if (!/^(?:@[a-z0-9._-]+\/[a-z0-9._-]+|[a-z0-9._-]+)$/.test(name)) return false;
+  // Package export maps are not present in imported archives. A declaration
+  // establishes the package root, not an arbitrary internal subpath.
+  if (specifier !== name ||
+      !/^(?:@[a-z0-9._-]+\/[a-z0-9._-]+|[a-z0-9._-]+)$/.test(name)) return false;
   try {
     const manifest = JSON.parse(nearestManifest(file, sourceMap));
     const version = manifest?.dependencies?.[name];

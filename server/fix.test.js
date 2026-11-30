@@ -130,7 +130,7 @@ test("accepts only resolvable new local, declared package, and Node imports", ()
     endLine: 1, original: "eval(input);", replacement });
   for (const replacement of [
     'import { evaluate } from "mathjs";\nevaluate(input);',
-    'const parser = require("@scope/parse/subpath");\nparser(input);',
+    'const parser = require("@scope/parse");\nparser(input);',
     'const fs = await import("node:fs/promises");\nfs.readFile(input);',
     'import { safe } from "./helper.js";\nsafe(input);',
   ]) {
@@ -140,6 +140,7 @@ test("accepts only resolvable new local, declared package, and Node imports", ()
   for (const replacement of [
     'import { evaluate } from "unavailable";\nevaluate(input);',
     'const parser = require("test-only");\nparser(input);',
+    'const parser = require("@scope/parse/unknown");\nparser(input);',
     'const parser = await import(input);\nparser(input);',
     'const parser = require("mathjs" + input);\nparser(input);',
     'const parser = createRequire(import.meta.url);\nparser("unavailable");',
