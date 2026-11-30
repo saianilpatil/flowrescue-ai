@@ -1,13 +1,36 @@
 
 rules:
   - id: unsafe-eval
-    languages:
-      - javascript
-      - typescript
+    languages: [javascript, typescript]
     severity: ERROR
     message: >
-      Dynamic code execution with eval() can be
-      dangerous when input is untrusted.
-      Investigate whether user-controlled data
-      can reach this function.
+      eval() executes JavaScript dynamically.
+      Investigate whether untrusted input reaches it.
     pattern: eval(...)
+
+  - id: unsafe-function-constructor
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >
+      Dynamic Function construction can execute
+      untrusted JavaScript. Review the input source.
+    pattern: new Function(...)
+
+  - id: unsafe-shell-execution
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: >
+      Shell command execution detected. Check whether
+      untrusted input can influence the command.
+    pattern-either:
+      - pattern: child_process.exec(...)
+      - pattern: child_process.execSync(...)
+      - pattern: require("child_process").exec(...)
+
+  - id: unsafe-innerhtml
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: >
+      HTML is being inserted dynamically.
+      Check whether the value contains untrusted input.
+    pattern: $ELEMENT.innerHTML = $VALUE
