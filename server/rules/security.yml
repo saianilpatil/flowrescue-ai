@@ -1,0 +1,13 @@
+
+rules:
+  - id: unsafe-eval
+    languages:
+      - javascript
+      - typescript
+    severity: ERROR
+    message: >
+      Dynamic code execution with eval() can be
+      dangerous when input is untrusted.
+      Investigate whether user-controlled data
+      can reach this function.
+    pattern: eval(...)

@@ -1,0 +1,713 @@
+
+import { useState } from "react";
+import type { ChangeEvent, DragEvent } from "react";
+import ReactMarkdown from "react-markdown";
+import "./App.css";
+
+const API_URL = "http://localhost:3001";
+const MAX_FILE_SIZE = 25 * 1024 * 1024;
+
+// -------------------------------------------
+// TYPES
+// -------------------------------------------
+
+type Finding = {
+  rule: string;
+  severity: string;
+  file: string;
+  line: number;
+  description: string;
+  status: string;
+};
+
+type ScanResult = {
+  project: string;
+  filesScanned: number;
+  findings: Finding[];
+  engine: string;
+  disclaimer: string;
+};
+
+type InvestigationResult = {
+  project: string;
+  finding: Finding | null;
+  analysis: string | null;
+  model?: string;
+  message?: string;
+  disclaimer?: string;
+};
+
+type AgentStep = {
+  tool: string;
+  path: string | null;
+  success: boolean;
+};
+
+type AgentResult = {
+  project: string;
+  filesScanned?: number;
+  finding?: Finding | null;
+  status: "complete" | "partial";
+  analysis: string;
+  steps: AgentStep[];
+  model: string;
+  retryable?: boolean;
+  engine?: string;
+  disclaimer?: string;
+};
+
+// -------------------------------------------
+// MAIN APPLICATION
+// -------------------------------------------
+
+function App() {
+  const [file, setFile] = useState<File | null>(null);
+  const [error, setError] = useState("");
+  const [dragging, setDragging] = useState(false);
+
+  // Semgrep scanning
+  const [scanning, setScanning] = useState(false);
+  const [result, setResult] = useState<ScanResult | null>(
+    null
+  );
+
+  // Original Gemini investigation
+  const [investigating, setInvestigating] = useState(false);
+  const [investigation, setInvestigation] =
+    useState<InvestigationResult | null>(null);
+
+  // Phase 8: Autonomous agent
+  const [agentRunning, setAgentRunning] = useState(false);
+  const [agentResult, setAgentResult] =
+    useState<AgentResult | null>(null);
+
+  const busy = scanning || investigating || agentRunning;
+
+  // -------------------------------------------
+  // 1. SELECT PROJECT FILE
+  // -------------------------------------------
+
+  function selectFile(selected?: File) {
+    if (busy) return;
+
+    setError("");
+    setResult(null);
+    setInvestigation(null);
+    setAgentResult(null);
+    setFile(null);
+    setDragging(false);
+
+    if (!selected) return;
+
+    if (!selected.name.toLowerCase().endsWith(".zip")) {
+      setError("Please select a ZIP file.");
+      return;
+    }
+
+    if (selected.size > MAX_FILE_SIZE) {
+      setError("Maximum ZIP size is 25 MB.");
+      return;
+    }
+
+    setFile(selected);
+  }
+
+  function handleInput(
+    event: ChangeEvent<HTMLInputElement>
+  ) {
+    selectFile(event.target.files?.[0]);
+    event.target.value = "";
+  }
+
+  function handleDrop(
+    event: DragEvent<HTMLDivElement>
+  ) {
+    event.preventDefault();
+    setDragging(false);
+
+    if (busy) return;
+
+    selectFile(event.dataTransfer.files[0]);
+  }
+
+  // -------------------------------------------
+  // 2. SEMGREP PROJECT SCAN
+  // -------------------------------------------
+
+  async function scanProject() {
+    if (!file || busy) return;
+
+    setScanning(true);
+    setError("");
+    setResult(null);
+    setInvestigation(null);
+    setAgentResult(null);
+
+    const formData = new FormData();
+    formData.append("project", file);
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/scan`,
+        {
+          method: "POST",
+          body: formData,
+        }
+      );
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          data.error || "Security scan failed."
+        );
+      }
+
+      setResult(data as ScanResult);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Unable to connect to the scanner."
+      );
+    } finally {
+      setScanning(false);
+    }
+  }
+
+  // -------------------------------------------
+  // 3. ORIGINAL GEMINI INVESTIGATION
+  // -------------------------------------------
+
+  async function investigateProject() {
+    if (!file || !result?.findings.length || busy) {
+      return;
+    }
+
+    setInvestigating(true);
+    setError("");
+    setInvestigation(null);
+
+    const formData = new FormData();
+    formData.append("project", file);
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/investigate`,
+        {
+          method: "POST",
+          body: formData,
+        }
+      );
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          data.error || "AI investigation failed."
+        );
+      }
+
+      setInvestigation(
+        data as InvestigationResult
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Unable to connect to Gemini AI."
+      );
+    } finally {
+      setInvestigating(false);
+    }
+  }
+
+  // -------------------------------------------
+  // 4. PHASE 8: AUTONOMOUS AGENT
+  // -------------------------------------------
+
+  async function runAutonomousInvestigation() {
+    if (!file || !result?.findings.length || busy) {
+      return;
+    }
+
+    setAgentRunning(true);
+    setAgentResult(null);
+    setError("");
+
+    const formData = new FormData();
+    formData.append("project", file);
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/agent/investigate`,
+        {
+          method: "POST",
+          body: formData,
+        }
+      );
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          data.error ||
+            "Autonomous investigation failed."
+        );
+      }
+
+      if (
+        data.status !== "complete" &&
+        data.status !== "partial"
+      ) {
+        throw new Error(
+          "Unexpected response from the security agent."
+        );
+      }
+
+      setAgentResult(data as AgentResult);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Unable to run the security agent."
+      );
+    } finally {
+      setAgentRunning(false);
+    }
+  }
+
+  // -------------------------------------------
+  // 5. USER INTERFACE
+  // -------------------------------------------
+
+  return (
+    <main className="app">
+
+      {/* NAVIGATION */}
+
+      <header className="navbar">
+        <div className="brand">
+          <span className="brand-icon">✦</span>
+          <span>
+            FlowRescue
+            <span className="accent"> AI</span>
+          </span>
+        </div>
+
+        <span className="nav-tag">
+          Security Workspace
+        </span>
+      </header>
+
+      {/* HERO */}
+
+      <section className="hero">
+        <div className="eyebrow">
+          AI-POWERED SECURITY ENGINEERING
+        </div>
+
+        <h1>
+          Your code deserves
+          <br />
+          <span className="accent">
+            better protection.
+          </span>
+        </h1>
+
+        <p>
+          Discover vulnerabilities, investigate
+          potential risks, and prepare secure fixes
+          with your AI security engineer.
+        </p>
+      </section>
+
+      {/* PROJECT UPLOAD */}
+
+      <section className="upload-card">
+        <div className="section-heading">
+          <h2>Start a security audit</h2>
+          <p>Import your project to begin.</p>
+        </div>
+
+        <div
+          className={`dropzone ${
+            dragging ? "dragging" : ""
+          }`}
+          onDragOver={(event) => {
+            event.preventDefault();
+            if (!busy) setDragging(true);
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={handleDrop}
+        >
+          <div className="upload-icon">↑</div>
+
+          <h3>Drop your project here</h3>
+          <p>or browse your files to get started</p>
+
+          <input
+            id="project-upload"
+            type="file"
+            accept=".zip,application/zip"
+            disabled={busy}
+            onChange={handleInput}
+          />
+
+          <label
+            htmlFor="project-upload"
+            className="upload-button"
+          >
+            Choose ZIP File
+          </label>
+
+          <span className="file-hint">
+            ZIP format · Maximum 25 MB
+          </span>
+        </div>
+
+        {file && (
+          <div className="file-selected">
+            <span>📦 {file.name}</span>
+            <span>
+              {(file.size / 1024 / 1024).toFixed(2)} MB
+            </span>
+          </div>
+        )}
+
+        <button
+          className="scan-button"
+          onClick={scanProject}
+          disabled={!file || busy}
+        >
+          {scanning
+            ? "Scanning project..."
+            : "Scan Project"}
+        </button>
+
+        <p className="security-note">
+          Local prototype. Use synthetic code only.
+          Scanning uses Semgrep static analysis.
+        </p>
+      </section>
+
+      {/* ERRORS */}
+
+      {error && (
+        <div className="results" role="alert">
+          <p className="error">{error}</p>
+        </div>
+      )}
+
+      {/* SCAN RESULTS */}
+
+      {result && (
+        <section
+          className="results"
+          aria-live="polite"
+        >
+          <h2>Security Scan Results</h2>
+
+          <p className="result-subtitle">
+            Project: {result.project}
+          </p>
+
+          <div className="result-stats">
+            <div>
+              <strong>{result.filesScanned}</strong>
+              <span>Files scanned</span>
+            </div>
+
+            <div>
+              <strong>{result.findings.length}</strong>
+              <span>Potential issues</span>
+            </div>
+          </div>
+
+          {/* SEMGREP FINDINGS */}
+
+          {result.findings.length === 0 ? (
+            <div className="finding">
+              No findings were reported by the
+              configured rules. This does not mean
+              the project is free of vulnerabilities.
+            </div>
+          ) : (
+            result.findings.map((finding, index) => (
+              <article
+                className="finding"
+                key={`${finding.rule}-${finding.file}-${finding.line}-${index}`}
+              >
+                <div className="finding-header">
+                  <h3>{finding.rule}</h3>
+
+                  <span className="severity">
+                    {finding.severity}
+                  </span>
+                </div>
+
+                <p>{finding.description}</p>
+
+                <div className="finding-location">
+                  {finding.file} — Line {finding.line}
+                </div>
+
+                <small>
+                  Status: {finding.status}
+                </small>
+              </article>
+            ))
+          )}
+
+          {/* STANDARD AI INVESTIGATION */}
+
+          {result.findings.length > 0 && (
+            <div className="investigation-section">
+              <h3>AI Security Investigator</h3>
+
+              <p className="result-subtitle">
+                Ask Gemini to investigate the first
+                detected finding using the relevant
+                code excerpt.
+              </p>
+
+              <button
+                className="scan-button"
+                onClick={investigateProject}
+                disabled={busy}
+              >
+                {investigating
+                  ? "Gemini is investigating..."
+                  : "✦ Investigate First Finding with AI"}
+              </button>
+
+              {investigating && (
+                <p
+                  className="security-note"
+                  role="status"
+                >
+                  Gemini is analyzing the finding.
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* STANDARD AI REPORT */}
+
+          {investigation?.analysis && (
+            <div className="ai-report">
+              <div className="ai-report-header">
+                <h3>✦ AI Security Investigation</h3>
+
+                <span className="ai-model-tag">
+                  {investigation.model || "Gemini AI"}
+                </span>
+              </div>
+
+              {investigation.finding && (
+                <p className="result-subtitle">
+                  Investigating:{" "}
+                  {investigation.finding.file}
+                  {" — Line "}
+                  {investigation.finding.line}
+                </p>
+              )}
+
+              <div className="ai-content">
+                <ReactMarkdown>
+                  {investigation.analysis}
+                </ReactMarkdown>
+              </div>
+
+              <p className="security-note">
+                {investigation.disclaimer ||
+                  "AI-generated analysis requires human verification."}
+              </p>
+            </div>
+          )}
+
+          {/* AUTONOMOUS AGENT BUTTON */}
+
+          {result.findings.length > 0 && (
+            <div className="investigation-section">
+              <h3>Autonomous Security Agent</h3>
+
+              <p className="result-subtitle">
+                Go beyond predefined code excerpts.
+                Allow Gemini to discover and inspect
+                project files using controlled,
+                read-only tools.
+              </p>
+
+              <button
+                className="scan-button"
+                onClick={runAutonomousInvestigation}
+                disabled={busy}
+              >
+                {agentRunning
+                  ? "Agent is investigating..."
+                  : "✦ Run Autonomous Investigation"}
+              </button>
+
+              {agentRunning && (
+                <p
+                  className="security-note"
+                  role="status"
+                >
+                  The agent is inspecting source files.
+                  Its activity timeline will appear
+                  when the request finishes.
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* AUTONOMOUS AGENT REPORT */}
+
+          {agentResult && (
+            <div className="ai-report">
+              <div className="ai-report-header">
+                <h3>
+                  ✦ Autonomous Investigation Report
+                </h3>
+
+                <span
+                  className={`agent-status ${agentResult.status}`}
+                >
+                  {agentResult.status === "complete"
+                    ? "Complete"
+                    : "Incomplete"}
+                </span>
+              </div>
+
+              <p className="result-subtitle">
+                Model: {agentResult.model}
+              </p>
+
+              {/* ACTIVITY TIMELINE */}
+
+              <h4>Agent Activity Timeline</h4>
+
+              <div className="agent-timeline">
+                {agentResult.steps.length === 0 ? (
+                  <p className="result-subtitle">
+                    No tool activity was recorded.
+                  </p>
+                ) : (
+                  agentResult.steps.map(
+                    (step, index) => (
+                      <div
+                        className="agent-step"
+                        key={`${step.tool}-${index}`}
+                      >
+                        <span aria-hidden="true">
+                          {step.success ? "✓" : "!"}
+                        </span>
+
+                        <div>
+                          <strong>
+                            {step.tool ===
+                            "list_project_files"
+                              ? "Project File Discovery"
+                              : step.tool ===
+                                  "read_project_file"
+                                ? "Source File Inspection"
+                                : step.tool}
+                          </strong>
+
+                          {step.path && (
+                            <p>{step.path}</p>
+                          )}
+
+                          <p>
+                            {step.success
+                              ? "Tool executed successfully"
+                              : "Tool execution failed"}
+                          </p>
+                        </div>
+                      </div>
+                    )
+                  )
+                )}
+              </div>
+
+              {/* AGENT ASSESSMENT */}
+
+              <h4>
+                {agentResult.status === "complete"
+                  ? "Security Assessment"
+                  : "Incomplete Investigation"}
+              </h4>
+
+              <div className="ai-content">
+                <ReactMarkdown>
+                  {agentResult.analysis}
+                </ReactMarkdown>
+              </div>
+
+              {agentResult.status === "partial" && (
+                <p className="agent-warning" role="status">
+                  Gemini became unavailable before the
+                  investigation finished. The tool
+                  activity above is preserved, but the
+                  final risk assessment is incomplete.
+                  You can retry the investigation.
+                </p>
+              )}
+
+              <p className="security-note">
+                {agentResult.disclaimer ||
+                  "AI-generated assessments require human verification."}
+              </p>
+            </div>
+          )}
+
+          {/* SCANNER DISCLAIMER */}
+
+          <p className="security-note">
+            {result.disclaimer}
+          </p>
+        </section>
+      )}
+
+      {/* FEATURES */}
+
+      <section className="features">
+        <div>
+          <span className="feature-icon">◎</span>
+          <h3>Detect</h3>
+          <p>
+            Find potential security weaknesses
+            using Semgrep static analysis.
+          </p>
+        </div>
+
+        <div>
+          <span className="feature-icon">◇</span>
+          <h3>Investigate</h3>
+          <p>
+            Investigate security findings through
+            Gemini and read-only agent tools.
+          </p>
+        </div>
+
+        <div>
+          <span className="feature-icon">✓</span>
+          <h3>Repair & Verify</h3>
+          <p>
+            Review proposed fixes and verify
+            results. Coming in a future phase.
+          </p>
+        </div>
+      </section>
+
+      {/* FOOTER */}
+
+      <footer>
+        FlowRescue AI · Homingo Hack Days 2026
+      </footer>
+    </main>
+  );
+}
+
+export default App;
