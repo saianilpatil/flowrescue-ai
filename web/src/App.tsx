@@ -1,11 +1,12 @@
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { ChangeEvent, DragEvent } from "react";
 import ReactMarkdown from "react-markdown";
 import "./App.css";
 
 const API_URL = import.meta.env.VITE_API_URL || "http://localhost:3001";
-const MAX_FILE_SIZE = 25 * 1024 * 1024;
+const MAX_ZIP_MB = Number(import.meta.env.VITE_MAX_ZIP_MB || 25);
+const MAX_FILE_SIZE = MAX_ZIP_MB * 1024 * 1024;
 
 // -------------------------------------------
 // TYPES
@@ -93,6 +94,11 @@ type PatchVerification = {
 // -------------------------------------------
 
 function App() {
+  const [authRequired, setAuthRequired] = useState<boolean | null>(null);
+  const [sessionToken, setSessionToken] = useState("");
+  const [demoCode, setDemoCode] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [accessError, setAccessError] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [sourceMode, setSourceMode] = useState<"zip" | "github">("zip");
   const [repositoryUrl, setRepositoryUrl] = useState("");
@@ -127,10 +133,57 @@ function App() {
 
   const busy = scanning || investigating || agentRunning || proposing || patchBusy;
 
+  useEffect(() => { void checkAccess(); }, []);
+
+  async function checkAccess() {
+    setAccessError("");
+    try {
+      const response = await fetch(`${API_URL}/api/access`);
+      const data = await response.json();
+      if (!response.ok || typeof data.authRequired !== "boolean") throw new Error();
+      setAuthRequired(data.authRequired);
+    } catch {
+      setAuthRequired(null);
+      setAccessError("The scanner is unavailable. Retry when the demo server is ready.");
+    }
+  }
+
+  async function startDemoSession() {
+    if (!demoCode || authBusy) return;
+    setAuthBusy(true);
+    setAccessError("");
+    try {
+      const response = await fetch(`${API_URL}/api/session`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: demoCode }),
+      });
+      const data = await response.json();
+      if (!response.ok || typeof data.token !== "string") {
+        throw new Error(data.error || "Demo access failed.");
+      }
+      setSessionToken(data.token);
+      setDemoCode("");
+    } catch (err) {
+      setAccessError(err instanceof Error ? err.message : "Demo access failed.");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function apiFetch(url: string, options: RequestInit) {
+    const response = await fetch(url, options);
+    if (response.status === 401 && authRequired) {
+      setSessionToken("");
+      setAccessError("Demo session expired. Enter the access code again.");
+    }
+    return response;
+  }
+
   function releaseSnapshot(id: string) {
     if (!id) return;
     void fetch(`${API_URL}/api/patch/discard`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
+      method: "POST", headers: { "Content-Type": "application/json",
+        ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}) },
       body: JSON.stringify({ snapshotId: id }),
     }).catch(() => { /* Server expiry remains the fallback. */ });
   }
@@ -151,20 +204,23 @@ function App() {
     setSelectedFindingIndex(0);
   }
 
-  function projectRequest() {
+  function projectRequest(): { prefix: string; options: RequestInit } {
+    const authHeaders: Record<string, string> = {};
+    if (sessionToken) authHeaders.Authorization = `Bearer ${sessionToken}`;
     if (sourceMode === "github") {
       return {
         prefix: "/api/github",
         options: {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", ...authHeaders },
           body: JSON.stringify({ repositoryUrl: repositoryUrl.trim() }),
         },
       };
     }
     const formData = new FormData();
     formData.append("project", file!);
-    return { prefix: "/api", options: { method: "POST", body: formData } };
+    return { prefix: "/api", options: { method: "POST", body: formData,
+      headers: authHeaders } };
   }
 
   // -------------------------------------------
@@ -186,7 +242,7 @@ function App() {
     }
 
     if (selected.size > MAX_FILE_SIZE) {
-      setError("Maximum ZIP size is 25 MB.");
+      setError(`Maximum ZIP size is ${MAX_ZIP_MB} MB.`);
       return;
     }
 
@@ -223,7 +279,7 @@ function App() {
     const request = projectRequest();
 
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `${API_URL}${request.prefix}/scan`,
         request.options
       );
@@ -264,7 +320,7 @@ function App() {
     const request = projectRequest();
 
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `${API_URL}${request.prefix}/investigate?findingIndex=${selectedFindingIndex}`,
         request.options
       );
@@ -307,7 +363,7 @@ function App() {
     const request = projectRequest();
 
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `${API_URL}${request.prefix}/agent/investigate?findingIndex=${selectedFindingIndex}`,
         request.options
       );
@@ -356,7 +412,7 @@ function App() {
     setError("");
     const request = projectRequest();
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `${API_URL}${request.prefix}/fix/propose?findingIndex=${selectedFindingIndex}`,
         request.options
       );
@@ -411,9 +467,10 @@ function App() {
   }
 
   async function patchRequest(path: string, payload: object) {
-    const response = await fetch(`${API_URL}/api/patch/${path}`, {
+    const response = await apiFetch(`${API_URL}/api/patch/${path}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json",
+        ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}) },
       body: JSON.stringify(payload),
     });
     const data = await response.json().catch(() => ({
@@ -485,6 +542,31 @@ function App() {
   // -------------------------------------------
   // 5. USER INTERFACE
   // -------------------------------------------
+
+  if (authRequired === null || (authRequired && !sessionToken)) {
+    return <main className="app">
+      <header className="navbar"><div className="brand"><span className="brand-icon">✦</span>
+        <span>FlowRescue<span className="accent"> AI</span></span></div>
+        <span className="nav-tag">Security Workspace</span></header>
+      <section className="upload-card access-card" aria-label="Controlled demo access">
+        <h1>{authRequired === null ? "Connecting to FlowRescue AI" : "Enter the demo access code"}</h1>
+        <p>{authRequired === null
+          ? "The scanner may need a moment to start."
+          : "A temporary session keeps your scan and patch review separate from other visitors."}</p>
+        {accessError && <p className="error" role="alert">{accessError}</p>}
+        {authRequired === null ?
+          <button type="button" className="scan-button" onClick={checkAccess}>Retry connection</button>
+          : <form onSubmit={(event) => { event.preventDefault(); void startDemoSession(); }}>
+            <label htmlFor="demo-code">Demo access code</label>
+            <input id="demo-code" type="password" autoComplete="off" value={demoCode}
+              onChange={(event) => setDemoCode(event.target.value)} maxLength={128} />
+            <button type="submit" className="scan-button" disabled={authBusy || !demoCode}>
+              {authBusy ? "Checking access..." : "Enter secure demo"}
+            </button>
+          </form>}
+      </section>
+    </main>;
+  }
 
   return (
     <main className="app">
@@ -580,7 +662,7 @@ function App() {
           </label>
 
           <span className="file-hint">
-            ZIP format · Maximum 25 MB
+            ZIP format · Maximum {MAX_ZIP_MB} MB
           </span>
         </div> : <div className="github-source">
           <label htmlFor="repository-url">Public repository URL</label>
@@ -588,7 +670,7 @@ function App() {
             placeholder="https://github.com/owner/repo"
             value={repositoryUrl} disabled={busy}
             onChange={(event) => { setRepositoryUrl(event.target.value); resetReports(); }} />
-          <span className="file-hint">Default branch · Public repositories · Maximum 25 MB archive</span>
+          <span className="file-hint">Default branch · Public repositories · Maximum {MAX_ZIP_MB} MB archive</span>
         </div>}
 
         {sourceMode === "zip" && file && (

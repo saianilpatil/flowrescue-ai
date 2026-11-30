@@ -6,6 +6,7 @@ const MAX_FILES = 3;
 const MAX_CONTEXT_CHARS = 12_000;
 const MAX_RESPONSE_CHARS = 30_000;
 const MAX_MODEL_CALLS = 3;
+const MAX_FIX_MS = 90_000;
 
 const errorMessages = {
   shape: "Gemini returned an incomplete fix proposal.",
@@ -210,6 +211,7 @@ export async function generateFixProposal(finding, sources, investigation, {
   allowedPaths = [finding.file],
   generateContent,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  timeoutMs = MAX_FIX_MS,
 } = {}) {
   const sourceMap = new Map(sources.map((source) => [source.name, source]));
   const primary = sourceMap.get(finding.file);
@@ -253,6 +255,10 @@ Return one proposal for the finding file. Add a companion proposal only when a r
       maxOutputTokens: 4500,
     },
   };
+  const deadline = AbortSignal.timeout(Math.min(MAX_FIX_MS,
+    Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : MAX_FIX_MS));
+  request.config.abortSignal = deadline;
+  const timedOut = () => Object.assign(new Error("Gemini fix proposal timed out."), { status: 504 });
   const call = generateContent || ((modelRequest) => {
     const ai = new GoogleGenAI({
       apiKey: process.env.GEMINI_API_KEY,
@@ -265,12 +271,14 @@ Return one proposal for the finding file. Add a companion proposal only when a r
   let formatRetries = 0;
   let feedback;
   while (calls < MAX_MODEL_CALLS) {
+    if (deadline.aborted) throw timedOut();
     request.contents = JSON.stringify({ ...input, ...(feedback ? { validationFeedback: feedback } : {}) });
     calls++;
     let response;
     try {
       response = await call(request);
     } catch (error) {
+      if (deadline.aborted) throw timedOut();
       if ((error?.status !== 503 && error?.status !== 504) || calls === MAX_MODEL_CALLS) throw error;
       await sleep(500 * calls);
       continue;

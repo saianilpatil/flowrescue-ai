@@ -45,7 +45,7 @@ async function generateWithRetry(ai, request) {
 
       console.error(
         `Gemini attempt ${attempt} failed:`,
-        error?.message || error
+        Number.isInteger(status) ? `status ${status}` : "request error"
       );
 
       // Retry only temporary service overload errors.
@@ -216,9 +216,7 @@ Be concise, accurate, and practical.
   // 8. SEND REQUEST WITH AUTOMATIC RETRIES
   // -------------------------------------------
 
-  console.log(
-    `Investigating ${finding.rule} in ${finding.file}`
-  );
+  console.log("Investigating selected Semgrep finding.");
 
   const response = await generateWithRetry(
     ai,

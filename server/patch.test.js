@@ -196,6 +196,23 @@ test("snapshot copies isolate altered inputs and approval IDs cannot cross revie
     scan: async () => ({ findings: [] }) }), /Select at least one approved/);
 });
 
+test("review ownership blocks another demo session from decisions, verification, and discard", async () => {
+  const store = createPatchReviewStore();
+  const review = store.create({ sources, findings: [finding], finding, proposals,
+    ownerId: "session-one" });
+  assert.throws(() => store.decide({ snapshotId: review.snapshotId,
+    proposalId: review.proposals[0].id, decision: "approved", ownerId: "session-two" }),
+  { status: 404 });
+  await assert.rejects(store.verify({ snapshotId: review.snapshotId,
+    ownerId: "session-two", scan: async () => ({ findings: [] }) }), { status: 404 });
+  assert.throws(() => store.discard({ snapshotId: review.snapshotId,
+    ownerId: "session-two" }), { status: 404 });
+  store.decide({ snapshotId: review.snapshotId, proposalId: review.proposals[0].id,
+    decision: "approved", ownerId: "session-one" });
+  assert.equal((await store.verify({ snapshotId: review.snapshotId, ownerId: "session-one",
+    scan: async () => ({ findings: [] }) })).application.length, 1);
+});
+
 test("real Semgrep re-scan detects the synthetic rule before and after an isolated edit", async () => {
   const before = await scanWithSemgrep([sources[0]]);
   assert.equal(before.findings.some((item) => item.rule.endsWith("unsafe-eval")), true);

@@ -69,8 +69,11 @@ function checkDownloadUrl(url, first, owner, repo) {
   }
 }
 
-export async function downloadPublicRepository(input, { fetchImpl = fetch, timeoutMs = DOWNLOAD_TIMEOUT_MS } = {}) {
+export async function downloadPublicRepository(input, { fetchImpl = fetch,
+  timeoutMs = DOWNLOAD_TIMEOUT_MS, maxArchiveBytes = MAX_GITHUB_ARCHIVE } = {}) {
   const parsed = parseRepositoryUrl(input);
+  const archiveLimit = Number.isInteger(maxArchiveBytes) && maxArchiveBytes > 0
+    ? Math.min(maxArchiveBytes, MAX_GITHUB_ARCHIVE) : MAX_GITHUB_ARCHIVE;
   const signal = AbortSignal.timeout(Math.min(DOWNLOAD_TIMEOUT_MS,
     Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DOWNLOAD_TIMEOUT_MS));
   const headers = {
@@ -119,7 +122,7 @@ export async function downloadPublicRepository(input, { fetchImpl = fetch, timeo
         throw new GitHubImportError("GitHub repository archive not found.", 404);
       }
       if (!response.ok) throw new GitHubImportError("Unable to download GitHub archive.", 502);
-      return { project: parsed.project, buffer: await readBounded(response, MAX_GITHUB_ARCHIVE, "GitHub archive") };
+      return { project: parsed.project, buffer: await readBounded(response, archiveLimit, "GitHub archive") };
     }
     throw new GitHubImportError("GitHub archive redirected too many times.", 502);
   } catch (error) {

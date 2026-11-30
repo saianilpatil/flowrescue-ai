@@ -381,6 +381,12 @@
 .review-button.reject { border-color: #9b6262; color: #fecaca; }
 .review-button:disabled { opacity: .55; cursor: not-allowed; }
 .review-status strong { text-transform: capitalize; color: #99f6e4; }
+.access-card { max-width: 520px; margin: 80px auto; }
+.access-card h1 { margin: 0 0 12px; font-size: clamp(24px, 5vw, 32px); }
+.access-card p { color: #cbd5e1; line-height: 1.6; }
+.access-card form { display: grid; gap: 12px; margin-top: 20px; }
+.access-card label { font-weight: 700; }
+.access-card input { width: 100%; box-sizing: border-box; padding: 12px; border: 1px solid #35465b; border-radius: 9px; background: #0a101b; color: #f1f5f9; font: inherit; }
 .patch-review { margin-top: 22px; }
 .patch-review p { color: #cbd5e1; line-height: 1.6; }
 .verification-results { margin-top: 20px; border-top: 1px solid #35465b; padding-top: 16px; }

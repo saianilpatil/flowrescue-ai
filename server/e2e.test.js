@@ -37,6 +37,27 @@ function scriptedAgent(finding, sources) {
   });
 }
 
+test("agent deadline ends a stalled model call without retries", async () => {
+  const finding = { file: "demo.js", line: 1, rule: "synthetic" };
+  const sources = [{ name: "demo.js", content: "eval(input);\n" }];
+  let calls = 0;
+  const keepAlive = setTimeout(() => {}, 50);
+  try {
+    await assert.rejects(runSecurityAgent(finding, sources, {
+    timeoutMs: 5,
+    wait: async () => {},
+    generateContent: ({ config }) => {
+      calls++;
+      return new Promise((_, reject) => config.abortSignal.addEventListener("abort", () =>
+        reject(Object.assign(new Error("aborted"), { status: 503 })), { once: true }));
+    },
+    }), { status: 504 });
+  } finally {
+    clearTimeout(keepAlive);
+  }
+  assert.equal(calls, 1);
+});
+
 function scriptedFix(finding, sources, investigation, options) {
   return generateFixProposal(finding, sources, investigation, {
     ...options,

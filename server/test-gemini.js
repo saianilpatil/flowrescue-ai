@@ -24,5 +24,5 @@ try {
 
   console.log("Gemini response:", response.text);
 } catch (error) {
-  console.error("Gemini error:", error.message);
+  console.error("Gemini request failed:", Number.isInteger(error?.status) ? `status ${error.status}` : "request error");
 }

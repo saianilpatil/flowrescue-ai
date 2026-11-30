@@ -1,0 +1,7 @@
+.env
+.env.*
+node_modules
+coverage
+*.log
+*.test.js
+test-gemini.js

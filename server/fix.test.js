@@ -210,3 +210,21 @@ test("surfaces model failures without creating a proposal", async () => {
   }), (error) => error === unavailable);
   assert.equal(attempts, 3);
 });
+
+test("bounds a stalled model proposal without retrying", async () => {
+  let attempts = 0;
+  const keepAlive = setTimeout(() => {}, 50);
+  try {
+    await assert.rejects(generateFixProposal(finding, sources, "Investigation", {
+    timeoutMs: 5,
+    generateContent: ({ config }) => {
+      attempts++;
+      return new Promise((_, reject) => config.abortSignal.addEventListener("abort", () =>
+        reject(Object.assign(new Error("aborted"), { status: 503 })), { once: true }));
+    },
+    }), { status: 504 });
+  } finally {
+    clearTimeout(keepAlive);
+  }
+  assert.equal(attempts, 1);
+});

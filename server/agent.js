@@ -20,6 +20,7 @@ const MAX_READ_CHARS = 5000;
 const MAX_TOOL_CALLS = 6;
 const MAX_RETRIES = 3;
 const REQUEST_TIMEOUT = 45000;
+const MAX_AGENT_MS = 120_000;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -186,6 +187,7 @@ async function withRetry(operation, wait = sleep) {
       return await operation();
     } catch (error) {
       if (
+        error?.deadlineExceeded ||
         !isTemporaryError(error) ||
         attempt === MAX_RETRIES
       ) {
@@ -270,7 +272,7 @@ function buildPartialResult(
 export async function runSecurityAgent(
   finding,
   sources,
-  { generateContent, wait = sleep } = {}
+  { generateContent, wait = sleep, timeoutMs = MAX_AGENT_MS } = {}
 ) {
   if (!generateContent && !process.env.GEMINI_API_KEY) {
     throw new Error(
@@ -284,7 +286,21 @@ export async function runSecurityAgent(
       timeout: REQUEST_TIMEOUT,
     },
   });
-  const requestModel = generateContent || ((request) => ai.models.generateContent(request));
+  const deadline = AbortSignal.timeout(Math.min(MAX_AGENT_MS,
+    Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : MAX_AGENT_MS));
+  const timedOut = () => Object.assign(new Error("Gemini investigation timed out."),
+    { status: 504, deadlineExceeded: true });
+  const requestModel = async (request) => {
+    if (deadline.aborted) throw timedOut();
+    try {
+      return await (generateContent || ((input) => ai.models.generateContent(input)))({
+        ...request, config: { ...request.config, abortSignal: deadline },
+      });
+    } catch (error) {
+      if (deadline.aborted) throw timedOut();
+      throw error;
+    }
+  };
 
   // -------------------------------------------
   // 7. INITIAL CONVERSATION
@@ -444,10 +460,7 @@ Your final assessment must reflect only
 the evidence collected through the tools.
 `;
 
-  console.log(
-    "Starting autonomous investigation: " +
-    `${finding.rule} in ${finding.file}`
-  );
+  console.log("Starting autonomous investigation.");
 
   // -------------------------------------------
   // 9. MAIN AGENT LOOP
@@ -595,10 +608,8 @@ the evidence collected through the tools.
 
           trace.push(step);
 
-          console.log(
-            `Agent tool: ${call.name}`,
-            step.path || ""
-          );
+          console.log("Agent tool completed:",
+            ["list_project_files", "read_project_file"].includes(call.name) ? call.name : "unknown");
         }
 
         toolResponses.push({

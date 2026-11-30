@@ -18,6 +18,7 @@ import { downloadPublicRepository, GitHubImportError } from "./github.js";
 import { generateFixProposal, ProposalValidationError } from "./fix.js";
 import { createPatchReviewStore, PatchReviewError } from "./patch.js";
 import { findingFingerprint, findingIdentity } from "./patch.js";
+import { AccessError, BusyError, createDemoSecurity, createGate } from "./security.js";
 
 // -------------------------------------------
 // 1. SERVER CONFIGURATION
@@ -25,14 +26,16 @@ import { findingFingerprint, findingIdentity } from "./patch.js";
 
 const app = express();
 const PORT = Number(process.env.PORT || 3001);
+const PRODUCTION = process.env.NODE_ENV === "production";
+const HOST = process.env.HOST || (PRODUCTION ? "0.0.0.0" : "127.0.0.1");
 const MB = 1024 * 1024;
 
 // Increased limits for larger source-code projects.
 // These limits are intentionally bounded to reduce ZIP-bomb risk.
-const MAX_ZIP = 25 * MB;
-const MAX_TOTAL = 80 * MB;
-const MAX_ENTRY = 3 * MB;
-const MAX_ENTRIES = 500;
+const MAX_ZIP = (PRODUCTION ? 8 : 25) * MB;
+const MAX_TOTAL = (PRODUCTION ? 20 : 80) * MB;
+const MAX_ENTRY = (PRODUCTION ? 1 : 3) * MB;
+const MAX_ENTRIES = PRODUCTION ? 200 : 500;
 
 const execFileAsync = promisify(execFile);
 
@@ -40,24 +43,93 @@ const rulesPath = fileURLToPath(
   new URL("./rules/security.yml", import.meta.url)
 );
 
+const webOrigin = process.env.WEB_ORIGIN || "http://localhost:5173";
+if (PRODUCTION) {
+  let parsed;
+  try { parsed = new URL(webOrigin); } catch { /* Checked below. */ }
+  if (!parsed || parsed.protocol !== "https:" || parsed.origin !== webOrigin ||
+      !process.env.GEMINI_API_KEY) {
+    throw new Error("Production requires an HTTPS WEB_ORIGIN and GEMINI_API_KEY.");
+  }
+}
+
 app.disable("x-powered-by");
 app.use(
   cors({
-    origin: process.env.WEB_ORIGIN || "http://localhost:5173",
+    origin: (requestOrigin, callback) =>
+      callback(null, requestOrigin === webOrigin ? webOrigin : false),
+    methods: ["GET", "POST"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+    maxAge: 600,
   })
 );
+app.use((_req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  res.set("X-Content-Type-Options", "nosniff");
+  res.set("Referrer-Policy", "no-referrer");
+  next();
+});
+app.locals.security = createDemoSecurity({ production: PRODUCTION });
+app.locals.gates = { requests: createGate(2), scanner: createGate(1), ai: createGate(1) };
+
+function sendControlledError(res, error) {
+  if (error.retryAfter) res.set("Retry-After", String(error.retryAfter));
+  return res.status(error.status).json({ error: error.message });
+}
+
+app.use("/api", (req, res, next) => {
+  if (req.path === "/session" || req.path === "/access") return next();
+  try {
+    req.demoSession = req.app.locals.security.authenticate(req.get("authorization"));
+    req.app.locals.security.limit(req.demoSession, req.baseUrl + req.path);
+    next();
+  } catch (error) {
+    if (error instanceof AccessError) return sendControlledError(res, error);
+    next(error);
+  }
+});
+
+app.get("/api/access", (req, res) => res.json({ authRequired: req.app.locals.security.enabled }));
+app.post("/api/session", express.json({ limit: "1kb" }), (req, res) => {
+  try {
+    const result = req.app.locals.security.login(req.body?.code, req.socket.remoteAddress);
+    res.json(result);
+  } catch (error) {
+    if (error instanceof AccessError) return sendControlledError(res, error);
+    throw error;
+  }
+});
 app.use("/api/github", express.json({ limit: "1kb" }));
 app.use("/api/patch", express.json({ limit: "2kb" }));
-const patchReviews = createPatchReviewStore();
+const patchReviews = createPatchReviewStore({ maxSourceBytes: (PRODUCTION ? 4 : 12) * MB });
 // Local test seams use the same routes and validators with scripted model and
 // transport responses. No imported project code is ever loaded or executed.
 app.locals.services = {
-  downloadPublicRepository,
+  downloadPublicRepository: (url) => downloadPublicRepository(url, { maxArchiveBytes: MAX_ZIP }),
   runSecurityAgent,
   generateFixProposal,
   scanWithSemgrep,
   hasModel: Boolean(process.env.GEMINI_API_KEY),
 };
+
+const projectRoutes = [
+  "/api/scan", "/api/github/scan", "/api/investigate", "/api/github/investigate",
+  "/api/agent/investigate", "/api/github/agent/investigate",
+  "/api/fix/propose", "/api/github/fix/propose",
+];
+app.use(projectRoutes, (req, res, next) => {
+  if (req.method !== "POST") return next();
+  try {
+    const release = req.app.locals.gates.requests.acquire();
+    // The route releases this after its work finishes, even if the client
+    // disconnects while Semgrep or Gemini is still running.
+    res.locals.releaseProject = release;
+    next();
+  } catch (error) {
+    if (error instanceof BusyError) return sendControlledError(res, error);
+    next(error);
+  }
+});
 
 // -------------------------------------------
 // 2. FILE UPLOAD CONFIGURATION
@@ -309,6 +381,9 @@ async function scanWithSemgrep(sources) {
         "--json",
         "--quiet",
         "--metrics=off",
+        "--jobs=1",
+        "--max-memory=192",
+        "--timeout=10",
         tempDir,
       ],
       {
@@ -367,6 +442,7 @@ async function scanWithSemgrep(sources) {
 // Both sources use the same bounded ZIP inspection and Semgrep scanner.
 function withProject(handler, github = false) {
   return async (req, res) => {
+    try {
     let buffer;
     let project;
     try {
@@ -387,7 +463,9 @@ function withProject(handler, github = false) {
       if (error instanceof GitHubImportError) {
         return res.status(error.status).json({ error: error.message });
       }
-      return res.status(400).json({ error: error?.message || "Invalid project upload." });
+      return res.status(400).json({ error: error?.code === "LIMIT_FILE_SIZE"
+        ? `ZIP exceeds the ${MAX_ZIP / MB} MB upload limit.`
+        : "Invalid project upload." });
     }
 
     let inspection;
@@ -395,12 +473,14 @@ function withProject(handler, github = false) {
       inspection = await inspectProject(buffer);
     } catch (error) {
       return res.status(400).json({
-        error: error instanceof Error ? error.message : "Invalid ZIP archive.",
+        error: PRODUCTION ? "Invalid or unsafe ZIP archive." :
+          error instanceof Error ? error.message : "Invalid ZIP archive.",
       });
     }
 
     try {
-      const scan = await req.app.locals.services.scanWithSemgrep(inspection.sources);
+      const scan = await req.app.locals.gates.scanner.run(() =>
+        req.app.locals.services.scanWithSemgrep(inspection.sources));
       const rawIndex = req.query.findingIndex;
       if (rawIndex !== undefined &&
           (typeof rawIndex !== "string" || !/^(0|[1-9]\d*)$/.test(rawIndex) ||
@@ -410,6 +490,9 @@ function withProject(handler, github = false) {
       const finding = scan.findings[Number(rawIndex ?? 0)] ?? null;
       await handler(req, res, inspection, scan, project, finding);
     } catch (error) {
+        if (error instanceof BusyError) {
+          return sendControlledError(res, error);
+        }
         if (error instanceof PatchReviewError) {
           return res.status(error.status).json({ error: error.message });
         }
@@ -428,6 +511,10 @@ function withProject(handler, github = false) {
           });
         }
 
+        if (error?.status === 504) {
+          return res.status(504).json({ error: "Gemini request timed out. Retry later." });
+        }
+
         if (error?.status === 429) {
           return res.status(429).json({
             error:
@@ -436,9 +523,10 @@ function withProject(handler, github = false) {
           });
         }
 
-        return res.status(500).json({
-          error: "Request failed. Check backend logs.",
-        });
+        return res.status(500).json({ error: "Request failed. Retry later." });
+    }
+    } finally {
+      res.locals.releaseProject?.();
     }
   };
 }
@@ -496,10 +584,9 @@ app.post(
       });
     }
 
-    const analysis = await investigateFinding(
-      finding,
-      inspection.sources
-    );
+    const analysis = await req.app.locals.gates.ai.run(() => investigateFinding(
+      finding, inspection.sources
+    ));
 
     return res.json({
       project,
@@ -538,10 +625,8 @@ app.post(
       });
     }
 
-    const agentResult = await req.app.locals.services.runSecurityAgent(
-      finding,
-      inspection.sources
-    );
+    const agentResult = await req.app.locals.gates.ai.run(() =>
+      req.app.locals.services.runSecurityAgent(finding, inspection.sources));
 
     return res.json({
       project,
@@ -563,22 +648,30 @@ app.post(
     if (!finding) {
       return res.status(400).json({ error: "No finding is available for a fix proposal." });
     }
+    if (PRODUCTION && inspection.sources.reduce((bytes, source) =>
+      bytes + Buffer.byteLength(source.content, "utf8"), 0) > 4 * MB) {
+      return res.status(413).json({ error: "Project is too large for patch review on this demo." });
+    }
     if (!req.app.locals.services.hasModel) {
       return res.status(503).json({ error: "Gemini API is not configured." });
     }
-    const investigation = await req.app.locals.services.runSecurityAgent(finding, inspection.sources);
+    const investigation = await req.app.locals.gates.ai.run(() =>
+      req.app.locals.services.runSecurityAgent(finding, inspection.sources));
     if (investigation.status !== "complete") {
       return res.status(503).json({ error: "Investigation was incomplete. Retry before proposing a fix." });
     }
     const allowedPaths = investigation.steps
       .filter((step) => step.success && step.tool === "read_project_file" && typeof step.path === "string")
       .map((step) => step.path);
-    const bundle = await req.app.locals.services.generateFixProposal(finding, inspection.sources, investigation.analysis, { allowedPaths });
+    const bundle = await req.app.locals.gates.ai.run(() =>
+      req.app.locals.services.generateFixProposal(finding, inspection.sources,
+        investigation.analysis, { allowedPaths }));
     const review = patchReviews.create({
       sources: inspection.sources,
       findings: scan.findings,
       finding,
       proposals: bundle.proposals,
+      ownerId: _req.demoSession.id,
     });
     return res.json({
       project,
@@ -605,9 +698,12 @@ function patchRoute(operation) {
           !req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
         throw new PatchReviewError("Send a JSON patch review request.");
       }
-      const result = await operation(req.body);
+      const result = await operation(req.body, req);
       res.json(result);
     } catch (error) {
+      if (error instanceof BusyError) {
+        return sendControlledError(res, error);
+      }
       if (error instanceof PatchReviewError) {
         return res.status(error.status).json({ error: error.message });
       }
@@ -620,10 +716,14 @@ function patchRoute(operation) {
   };
 }
 
-app.post("/api/patch/decision", patchRoute((body) => patchReviews.decide(body)));
-app.post("/api/patch/verify", patchRoute((body) =>
-  patchReviews.verify({ snapshotId: body.snapshotId, scan: app.locals.services.scanWithSemgrep })));
-app.post("/api/patch/discard", patchRoute((body) => patchReviews.discard(body)));
+app.post("/api/patch/decision", patchRoute((body, req) =>
+  patchReviews.decide({ ...body, ownerId: req.demoSession.id })));
+app.post("/api/patch/verify", patchRoute((body, req) =>
+  patchReviews.verify({ snapshotId: body.snapshotId, ownerId: req.demoSession.id,
+    scan: (sources) => req.app.locals.gates.scanner.run(() =>
+      req.app.locals.services.scanWithSemgrep(sources)) })));
+app.post("/api/patch/discard", patchRoute((body, req) =>
+  patchReviews.discard({ ...body, ownerId: req.demoSession.id })));
 
 // Keep malformed request bodies out of logs and API responses.
 app.use((error, _req, res, _next) => {
@@ -639,9 +739,11 @@ app.use((error, _req, res, _next) => {
 // -------------------------------------------
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  app.listen(PORT, "127.0.0.1", () => {
+  const server = app.listen(PORT, HOST, () => {
     console.log(`FlowRescue API running on port ${PORT}`);
   });
+  server.headersTimeout = 15_000;
+  server.requestTimeout = 30_000;
 }
 
 export { app, inspectProject, scanWithSemgrep };

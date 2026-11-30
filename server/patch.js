@@ -188,29 +188,33 @@ export function applyApprovedChanges(sources, proposals) {
   return { patched, patches: patches.reverse() };
 }
 
-export function createPatchReviewStore({ now = () => Date.now(), ttlMs = TTL_MS } = {}) {
+export function createPatchReviewStore({ now = () => Date.now(), ttlMs = TTL_MS,
+  maxSourceBytes = MAX_SOURCE_BYTES } = {}) {
   const reviews = new Map();
   const prune = () => {
     for (const [id, review] of reviews) if (now() >= review.expiresAt) reviews.delete(id);
   };
-  const get = (snapshotId) => {
+  const get = (snapshotId, ownerId) => {
     if (!validId(snapshotId)) throw new PatchReviewError("Invalid snapshot ID.");
     const review = reviews.get(snapshotId);
     if (!review || now() >= review.expiresAt) {
       reviews.delete(snapshotId);
       throw new PatchReviewError("The project snapshot expired or was discarded. Generate a new proposal.", 410);
     }
+    if (review.ownerId !== ownerId) {
+      throw new PatchReviewError("Project snapshot not found for this session.", 404);
+    }
     return review;
   };
   return {
-    create({ sources, findings, finding, proposals }) {
+    create({ sources, findings, finding, proposals, ownerId }) {
       prune();
       if (reviews.size >= MAX_SNAPSHOTS) {
         throw new PatchReviewError("Too many active reviews. Discard one or wait for expiry.", 429);
       }
       if (!Array.isArray(sources) || !Array.isArray(findings) || !Array.isArray(proposals) ||
           !proposals.length || sources.reduce((size, source) =>
-            size + Buffer.byteLength(source.content || "", "utf8"), 0) > MAX_SOURCE_BYTES) {
+            size + Buffer.byteLength(source.content || "", "utf8"), 0) > maxSourceBytes) {
         throw new PatchReviewError("Project is too large for an isolated patch review.", 413);
       }
       if (new Set(sources.map((source) => source.name)).size !== sources.length) {
@@ -223,6 +227,7 @@ export function createPatchReviewStore({ now = () => Date.now(), ttlMs = TTL_MS 
         proposalCopy.map((proposal) => proposal.path));
       const snapshotId = randomUUID();
       reviews.set(snapshotId, {
+        ownerId,
         expiresAt: now() + ttlMs,
         sources: Object.freeze(sourceCopy), findings: Object.freeze(findings.map((item) => Object.freeze({ ...item }))),
         finding: Object.freeze({ ...finding }), proposals: Object.freeze(proposalCopy),
@@ -231,8 +236,8 @@ export function createPatchReviewStore({ now = () => Date.now(), ttlMs = TTL_MS 
       });
       return { snapshotId, proposals: proposalCopy, expiresAt: reviews.get(snapshotId).expiresAt };
     },
-    decide({ snapshotId, proposalId, decision }) {
-      const review = get(snapshotId);
+    decide({ snapshotId, proposalId, decision, ownerId }) {
+      const review = get(snapshotId, ownerId);
       if (!validId(proposalId) || !review.decisions.has(proposalId) ||
           !["approved", "rejected"].includes(decision)) {
         throw new PatchReviewError("Choose Approve or Reject for a proposal in this snapshot.");
@@ -241,8 +246,8 @@ export function createPatchReviewStore({ now = () => Date.now(), ttlMs = TTL_MS 
       review.revision++;
       return { proposalId, status: decision };
     },
-    async verify({ snapshotId, scan }) {
-      const review = get(snapshotId);
+    async verify({ snapshotId, scan, ownerId }) {
+      const review = get(snapshotId, ownerId);
       if (typeof scan !== "function") throw new PatchReviewError("Scanner is unavailable.", 503);
       const validated = validateFixBundle({ proposals: review.proposals }, review.finding,
         review.sources, review.proposals.map((proposal) => proposal.path));
@@ -259,7 +264,7 @@ export function createPatchReviewStore({ now = () => Date.now(), ttlMs = TTL_MS 
         status: review.decisions.get(proposal.id) }));
       const { patched, patches } = applyApprovedChanges(review.sources, approved);
       const after = await scan(patched);
-      if (get(snapshotId) !== review || review.revision !== revision) {
+      if (get(snapshotId, ownerId) !== review || review.revision !== revision) {
         throw new PatchReviewError("Review decisions changed during verification. Run verification again.", 409);
       }
       if (!after || !Array.isArray(after.findings)) {
@@ -274,8 +279,8 @@ export function createPatchReviewStore({ now = () => Date.now(), ttlMs = TTL_MS 
         warning: "A disappeared Semgrep finding is not proof of a secure fix. Review the patch and test it in a trusted environment.",
       };
     },
-    discard({ snapshotId }) {
-      get(snapshotId);
+    discard({ snapshotId, ownerId }) {
+      get(snapshotId, ownerId);
       reviews.delete(snapshotId);
       return { discarded: true };
     },
