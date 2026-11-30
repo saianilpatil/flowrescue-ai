@@ -95,6 +95,51 @@ test("reports GitHub rate limits", async () => {
   );
 });
 
+test("falls back to GitHub's default-branch archive when metadata is rate limited", async () => {
+  const calls = [];
+  const sha = "a".repeat(40);
+  const result = await downloadPublicRepository("https://github.com/acme/demo", {
+    fetchImpl: async (url, options) => {
+      calls.push([String(url), options.redirect]);
+      if (calls.length === 1) return new Response(null, { status: 403 });
+      if (calls.length === 2) return new Response(null, { status: 302,
+        headers: { location: `https://codeload.github.com/acme/demo/zip/${sha}` } });
+      return archive();
+    },
+  });
+  assert.equal(result.project, "acme/demo");
+  assert.equal(result.buffer.subarray(0, 4).toString("hex"), "504b0304");
+  assert.deepEqual(calls, [
+    ["https://api.github.com/repos/acme/demo", "manual"],
+    ["https://github.com/acme/demo/archive/HEAD.zip", "manual"],
+    [`https://codeload.github.com/acme/demo/zip/${sha}`, "manual"],
+  ]);
+});
+
+test("rate-limit fallback rejects unsafe redirects and oversized archives", async () => {
+  for (const location of ["https://evil.example/archive.zip",
+    "https://codeload.github.com/acme/other/zip/" + "a".repeat(40),
+    "https://codeload.github.com/acme/demo/zip/main"]) {
+    let calls = 0;
+    await assert.rejects(downloadPublicRepository("https://github.com/acme/demo", {
+      fetchImpl: async () => ++calls === 1 ? new Response(null, { status: 429 }) :
+        new Response(null, { status: 302, headers: { location } }),
+    }), { status: 502 });
+    assert.equal(calls, 2);
+  }
+  let calls = 0;
+  await assert.rejects(downloadPublicRepository("https://github.com/acme/demo", {
+    maxArchiveBytes: 5,
+    fetchImpl: async () => {
+      calls++;
+      if (calls === 1) return new Response(null, { status: 403 });
+      if (calls === 2) return new Response(null, { status: 302,
+        headers: { location: "https://codeload.github.com/acme/demo/zip/" + "a".repeat(40) } });
+      return archive();
+    },
+  }), { status: 413 });
+});
+
 test("bounds metadata and times out a stalled GitHub response", async () => {
   await assert.rejects(downloadPublicRepository("https://github.com/acme/demo", {
     fetchImpl: async () => new Response("x", { headers: { "content-length": String(1024 * 1024 + 1) } }),

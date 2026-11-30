@@ -69,6 +69,43 @@ function checkDownloadUrl(url, first, owner, repo) {
   }
 }
 
+// GitHub's unauthenticated metadata API has a small, shared rate limit on
+// free hosts. GitHub's HEAD archive URL resolves the repository's default
+// branch without metadata. Accept only its direct codeload commit redirect.
+async function downloadDefaultArchiveWithoutApi(parsed, fetchImpl, headers, signal, archiveLimit) {
+  const headUrl = `https://github.com/${parsed.owner}/${parsed.repo}/archive/HEAD.zip`;
+  const headResponse = await fetchImpl(headUrl, { headers, redirect: "manual", signal });
+  if (headResponse.status === 404) {
+    throw new GitHubImportError("Public GitHub repository not found.", 404);
+  }
+  if (headResponse.status === 403 || headResponse.status === 429) {
+    throw new GitHubImportError("GitHub rate limit reached. Try again later.", 429);
+  }
+  if (headResponse.status !== 302) {
+    throw new GitHubImportError("Unable to resolve the GitHub default branch archive.", 502);
+  }
+  const location = headResponse.headers.get("location");
+  await headResponse.body?.cancel();
+  if (!location) throw new GitHubImportError("GitHub archive redirect is missing.", 502);
+  const archiveUrl = new URL(location, headUrl);
+  checkDownloadUrl(archiveUrl, false, parsed.owner, parsed.repo);
+  const parts = archiveUrl.pathname.split("/");
+  if (parts.length !== 5 || parts[1].toLowerCase() !== parsed.owner.toLowerCase() ||
+      parts[2].toLowerCase() !== parsed.repo.toLowerCase() || parts[3] !== "zip" ||
+      !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(parts[4])) {
+    throw new GitHubImportError("GitHub returned an unsafe archive redirect.", 502);
+  }
+  const response = await fetchImpl(archiveUrl, { headers, redirect: "manual", signal });
+  if (response.status === 403 || response.status === 429) {
+    throw new GitHubImportError("GitHub rate limit reached. Try again later.", 429);
+  }
+  if (response.status === 404) {
+    throw new GitHubImportError("GitHub repository archive not found.", 404);
+  }
+  if (!response.ok) throw new GitHubImportError("Unable to download GitHub archive.", 502);
+  return { project: parsed.project, buffer: await readBounded(response, archiveLimit, "GitHub archive") };
+}
+
 export async function downloadPublicRepository(input, { fetchImpl = fetch,
   timeoutMs = DOWNLOAD_TIMEOUT_MS, maxArchiveBytes = MAX_GITHUB_ARCHIVE } = {}) {
   const parsed = parseRepositoryUrl(input);
@@ -90,7 +127,8 @@ export async function downloadPublicRepository(input, { fetchImpl = fetch,
       throw new GitHubImportError("Public GitHub repository not found.", 404);
     }
     if (metadataResponse.status === 403 || metadataResponse.status === 429) {
-      throw new GitHubImportError("GitHub rate limit reached. Try again later.", 429);
+      await metadataResponse.body?.cancel();
+      return downloadDefaultArchiveWithoutApi(parsed, fetchImpl, headers, signal, archiveLimit);
     }
     if (!metadataResponse.ok) {
       throw new GitHubImportError("Unable to verify the GitHub repository.", 502);
