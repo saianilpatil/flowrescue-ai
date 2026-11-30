@@ -81,12 +81,13 @@ function executeTool(name, args, sources) {
   // TOOL 1: LIST PROJECT FILES
 
   if (name === "list_project_files") {
+    const sourceFiles = sources.filter((source) => /\.(?:jsx?|tsx?)$/.test(source.name));
     return {
-      totalFiles: sources.length,
-      files: sources
+      totalFiles: sourceFiles.length,
+      files: sourceFiles
         .slice(0, 200)
         .map((source) => source.name),
-      truncated: sources.length > 200,
+      truncated: sourceFiles.length > 200,
     };
   }
 
@@ -103,7 +104,7 @@ function executeTool(name, args, sources) {
     // Never access arbitrary files on the computer.
 
     const source = sources.find(
-      (item) => item.name === args.path
+      (item) => item.name === args.path && /\.(?:jsx?|tsx?)$/.test(item.name)
     );
 
     if (!source) {

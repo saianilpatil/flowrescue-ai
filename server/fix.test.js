@@ -118,6 +118,68 @@ test("retries a rejected proposal and accepts a safe revision", async () => {
   assert.equal(proposal.proposals[0].replacement, valid.replacement);
 });
 
+test("accepts only resolvable new local, declared package, and Node imports", () => {
+  const localFinding = { ...finding, file: "project/src/demo.js", line: 1 };
+  const base = { name: localFinding.file, content: "eval(input);\n" };
+  const manifest = { name: "project/package.json", content: JSON.stringify({
+    dependencies: { mathjs: "^14.0.0", "@scope/parse": "1.0.0" },
+    devDependencies: { "test-only": "1.0.0" },
+  }) };
+  const helper = { name: "project/src/helper.js", content: "export const safe = Number;\n" };
+  const proposal = (replacement) => ({ ...valid, path: base.name, startLine: 1,
+    endLine: 1, original: "eval(input);", replacement });
+  for (const replacement of [
+    'import { evaluate } from "mathjs";\nevaluate(input);',
+    'const parser = require("@scope/parse/subpath");\nparser(input);',
+    'const fs = await import("node:fs/promises");\nfs.readFile(input);',
+    'import { safe } from "./helper.js";\nsafe(input);',
+  ]) {
+    assert.equal(validateFixProposal(proposal(replacement), localFinding,
+      [base, manifest, helper]).path, base.name);
+  }
+  for (const replacement of [
+    'import { evaluate } from "unavailable";\nevaluate(input);',
+    'const parser = require("test-only");\nparser(input);',
+    'const parser = await import(input);\nparser(input);',
+    'const parser = require("mathjs" + input);\nparser(input);',
+    'const parser = createRequire(import.meta.url);\nparser("unavailable");',
+    'const parser = module["require"]("unavailable");\nparser(input);',
+    'import { safe } from "./missing.js";\nsafe(input);',
+    'import { safe } from "../../outside.js";\nsafe(input);',
+  ]) {
+    assert.throws(() => validateFixProposal(proposal(replacement), localFinding,
+      [base, manifest, helper]), { code: "dependency" });
+  }
+  assert.throws(() => validateFixProposal(proposal('require("mathjs");'),
+    localFinding, [base, { ...manifest, content: "not json" }]), { code: "dependency" });
+  assert.throws(() => validateFixProposal(proposal('require("mathjs");'),
+    localFinding, [base, { ...manifest, content: '{"dependencies":{"mathjs":"file:../lib"}}' }]),
+  { code: "dependency" });
+});
+
+test("retains existing imports and retries a missing dependency once with bounded feedback", async () => {
+  const existing = [{ name: finding.file, content: 'import x from "legacy";\n' + sources[0].content }];
+  const shifted = { ...finding, line: 3 };
+  assert.equal(validateFixProposal({ ...valid, startLine: 3, endLine: 3 }, shifted,
+    existing).replacement, valid.replacement);
+  let calls = 0;
+  const result = await generateFixProposal(finding, sources, "Investigation", {
+    generateContent: async (request) => {
+      calls++;
+      if (calls === 2) {
+        const feedback = JSON.parse(request.contents).validationFeedback;
+        assert.equal(feedback.code, "dependency");
+        assert.ok(!JSON.stringify(feedback).includes("mathjs"));
+      }
+      return { text: JSON.stringify({ proposals: [{ ...valid, replacement: calls === 1
+        ? 'import { evaluate } from "mathjs";\n  return evaluate(input);'
+        : valid.replacement }] }) };
+    },
+  });
+  assert.equal(calls, 2);
+  assert.equal(result.proposals[0].replacement, valid.replacement);
+});
+
 test("returns a validated proposal from structured model output", async () => {
   const proposal = await generateFixProposal(finding, sources, "Investigation", {
     generateContent: async (request) => {

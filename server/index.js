@@ -309,7 +309,8 @@ async function inspectProject(buffer) {
 
         const extension = extname(path).toLowerCase();
 
-        if (!allowedExtensions.has(extension)) {
+        if (!allowedExtensions.has(extension) &&
+            path.split("/").at(-1) !== "package.json") {
           zip.readEntry();
           return;
         }

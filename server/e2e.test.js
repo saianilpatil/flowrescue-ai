@@ -261,3 +261,16 @@ test("invalid, traversal, and symlink ZIP entries are rejected before scanning",
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("ZIP inspection retains package manifests as bounded read-only dependency metadata", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "flowrescue-manifest-zip-"));
+  try {
+    await writeFile(join(dir, "demo.js"), "eval(input);\n");
+    await writeFile(join(dir, "package.json"), '{"dependencies":{"mathjs":"1.0.0"}}');
+    execFileSync("zip", ["-q", "project.zip", "demo.js", "package.json"], { cwd: dir });
+    const inspection = await inspectProject(await readFile(join(dir, "project.zip")));
+    assert.deepEqual(inspection.sources.map((source) => source.name), ["demo.js", "package.json"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
