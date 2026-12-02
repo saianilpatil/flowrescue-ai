@@ -105,6 +105,20 @@ test("HTTP access gate, CORS, body limits, rejected uploads, and review ownershi
     assert.equal(loginA.status, 200);
     const a = loginA.body.token;
     const b = loginB.body.token;
+    const workingAgent = app.locals.services.runSecurityAgent;
+    app.locals.services.runSecurityAgent = async () => {
+      throw Object.assign(new Error(JSON.stringify({ error: { status: "FAILED_PRECONDITION",
+        message: "User location is not supported for the API use." } })),
+      { name: "ApiError", status: 400 });
+    };
+    try {
+      const unavailable = await zip("/api/agent/investigate", a);
+      assert.equal(unavailable.status, 502);
+      assert.match(unavailable.body.error, /network location/);
+      assert.doesNotMatch(unavailable.body.error, /FAILED_PRECONDITION/);
+    } finally {
+      app.locals.services.runSecurityAgent = workingAgent;
+    }
     assert.equal((await zip("/api/scan", a)).status, 200);
     assert.equal((await zip("/api/scan", a, Buffer.from("not zip"))).status, 400);
     assert.equal((await zip("/api/scan", a, Buffer.alloc(26 * 1024 * 1024))).status, 400);

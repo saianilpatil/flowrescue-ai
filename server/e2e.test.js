@@ -60,6 +60,17 @@ test("agent deadline ends a stalled model call without retries", async () => {
   assert.equal(calls, 1);
 });
 
+test("permanent Gemini 400 ends the agent request without retrying", async () => {
+  let calls = 0;
+  const rejected = Object.assign(new Error("synthetic bad request"), { status: 400, name: "ApiError" });
+  await assert.rejects(runSecurityAgent(
+    { file: "demo.js", line: 1, rule: "synthetic" },
+    [{ name: "demo.js", content: "eval(input);\n" }],
+    { wait: async () => {}, generateContent: async () => { calls++; throw rejected; } },
+  ), rejected);
+  assert.equal(calls, 1);
+});
+
 function scriptedFix(finding, sources, investigation, options) {
   return generateFixProposal(finding, sources, investigation, {
     ...options,
