@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { classifyGeminiError } from "./gemini-error.js";
 
 import express from "express";
 import cors from "cors";
@@ -500,7 +501,8 @@ function withProject(handler, github = false) {
         if (error instanceof ProposalValidationError) {
           return res.status(422).json({ error: error.message, code: error.code });
         }
-        console.error("FlowRescue request failed:", error?.name || "Error", error?.status || "");
+        console.error("FlowRescue request failed:", error?.name || "Error",
+          error?.status || "", classifyGeminiError(error));
 
         if (res.headersSent) return;
 
@@ -521,6 +523,12 @@ function withProject(handler, github = false) {
             error:
               "Gemini's rate limit or quota was reached. " +
               "Check your API quota before retrying.",
+          });
+        }
+
+        if (error?.status === 400 && error?.name === "ApiError") {
+          return res.status(502).json({
+            error: "Gemini rejected the model request. Contact the demo operator.",
           });
         }
 
