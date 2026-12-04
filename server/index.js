@@ -29,6 +29,7 @@ const app = express();
 const PORT = Number(process.env.PORT || 3001);
 const PRODUCTION = process.env.NODE_ENV === "production";
 const HOST = process.env.HOST || (PRODUCTION ? "0.0.0.0" : "127.0.0.1");
+if (PRODUCTION) app.set("trust proxy", 1);
 const MB = 1024 * 1024;
 
 // Increased limits for larger source-code projects.
@@ -90,10 +91,13 @@ app.use("/api", (req, res, next) => {
   }
 });
 
-app.get("/api/access", (req, res) => res.json({ authRequired: req.app.locals.security.enabled }));
+app.get("/api/access", (req, res) => res.json({
+  authRequired: req.app.locals.security.passwordRequired,
+  sessionRequired: req.app.locals.security.enabled,
+}));
 app.post("/api/session", express.json({ limit: "1kb" }), (req, res) => {
   try {
-    const result = req.app.locals.security.login(req.body?.code, req.socket.remoteAddress);
+    const result = req.app.locals.security.login(req.body?.code, req.ip);
     res.json(result);
   } catch (error) {
     if (error instanceof AccessError) return sendControlledError(res, error);

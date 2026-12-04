@@ -40,6 +40,28 @@ test("login guesses and global AI quota are bounded", () => {
     "/api/fix/propose"), { status: 429 });
 });
 
+test("public visitors receive separate expiring sessions and cannot bypass peer quotas", () => {
+  let now = 0;
+  const security = createDemoSecurity({ production: true, publicAccess: true,
+    accessCode: undefined, now: () => now });
+  assert.equal(security.passwordRequired, false);
+  assert.throws(() => security.authenticate(undefined), { status: 401 });
+  const first = security.login(undefined, "visitor-ip");
+  const second = security.login(undefined, "visitor-ip");
+  assert.equal(first.authRequired, false);
+  assert.notEqual(first.token, second.token);
+  const a = security.authenticate(`Bearer ${first.token}`);
+  const b = security.authenticate(`Bearer ${second.token}`);
+  assert.notEqual(a.id, b.id);
+  for (let i = 0; i < 4; i++) security.limit(i % 2 ? a : b, "/api/fix/propose");
+  assert.throws(() => security.limit(a, "/api/agent/investigate"), { status: 429 });
+  security.login(undefined, "visitor-ip");
+  security.login(undefined, "visitor-ip");
+  assert.throws(() => security.login(undefined, "visitor-ip"), { status: 429 });
+  now = 30 * 60_000;
+  assert.throws(() => security.authenticate(`Bearer ${first.token}`), { status: 401 });
+});
+
 test("concurrency gate rejects excess work and releases after success or failure", async () => {
   const gate = createGate(1);
   const release = gate.acquire();
@@ -143,6 +165,24 @@ test("HTTP access gate, CORS, body limits, rejected uploads, and review ownershi
       const busy = await zip("/api/scan", a);
       assert.equal(busy.status, 503);
     } finally { release(); }
+    app.locals.security = createDemoSecurity({ production: true, publicAccess: true,
+      accessCode: undefined });
+    const publicAccess = await fetch(`${base}/api/access`).then((res) => res.json());
+    assert.deepEqual(publicAccess, { authRequired: false, sessionRequired: true });
+    assert.equal((await zip("/api/scan")).status, 401);
+    const visitorA = await json("/api/session", {});
+    const visitorB = await json("/api/session", {});
+    assert.equal(visitorA.status, 200);
+    assert.equal(visitorB.status, 200);
+    assert.notEqual(visitorA.body.token, visitorB.body.token);
+    assert.equal((await zip("/api/scan", visitorA.body.token)).status, 200);
+    const publicProposal = await zip("/api/fix/propose", visitorA.body.token);
+    assert.equal(publicProposal.status, 200);
+    assert.equal((await json("/api/patch/decision", { snapshotId: publicProposal.body.snapshotId,
+      proposalId: publicProposal.body.proposals[0].id, decision: "approved" },
+    visitorB.body.token)).status, 404);
+    assert.equal((await json("/api/patch/discard", { snapshotId: publicProposal.body.snapshotId },
+      visitorA.body.token)).status, 200);
   } finally {
     app.locals.security = originalSecurity;
     app.locals.services = originalServices;

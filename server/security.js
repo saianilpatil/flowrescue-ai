@@ -48,15 +48,17 @@ export function createGate(limit = 1) {
 
 export function createDemoSecurity({
   accessCode = process.env.DEMO_ACCESS_CODE,
+  publicAccess = process.env.PUBLIC_DEMO_ACCESS === "true",
   production = process.env.NODE_ENV === "production",
   now = () => Date.now(),
 } = {}) {
-  if (production && (typeof accessCode !== "string" ||
+  if (production && !publicAccess && (typeof accessCode !== "string" ||
       accessCode.length < 20 || accessCode.length > 128)) {
     throw new Error("Production requires a DEMO_ACCESS_CODE of 20–128 characters.");
   }
-  const enabled = typeof accessCode === "string" && accessCode.length > 0;
-  const expected = enabled ? digest(accessCode) : null;
+  const passwordRequired = !publicAccess && typeof accessCode === "string" && accessCode.length > 0;
+  const enabled = publicAccess || passwordRequired;
+  const expected = passwordRequired ? digest(accessCode) : null;
   const sessions = new Map();
   const buckets = new Map();
 
@@ -94,13 +96,14 @@ export function createDemoSecurity({
 
   return {
     enabled,
+    passwordRequired,
     login(code, peer = "unknown") {
       if (!enabled) return { authRequired: false };
       const client = String(peer).slice(0, 100);
-      charge([{ key: `login:${client}`, limit: 20 },
-        { key: "login:global", limit: 60 }], LOGIN_WINDOW_MS);
-      if (typeof code !== "string" || code.length > 128 ||
-          !timingSafeEqual(digest(code), expected)) {
+      charge([{ key: `login:${client}`, limit: publicAccess ? 4 : 20 },
+        { key: "login:global", limit: publicAccess ? 24 : 60 }], LOGIN_WINDOW_MS);
+      if (passwordRequired && (typeof code !== "string" || code.length > 128 ||
+          !timingSafeEqual(digest(code), expected))) {
         throw new AccessError("Invalid demo access code.");
       }
       prune();
@@ -109,16 +112,16 @@ export function createDemoSecurity({
       }
       const token = randomBytes(32).toString("base64url");
       const expiresAt = now() + SESSION_MS;
-      sessions.set(tokenKey(token), { id: randomUUID(), expiresAt });
-      return { authRequired: true, token, expiresAt };
+      sessions.set(tokenKey(token), { id: randomUUID(), peer: client, expiresAt });
+      return { authRequired: passwordRequired, token, expiresAt };
     },
     authenticate(header) {
       if (!enabled) return { id: "local-demo" };
       const match = typeof header === "string" && /^Bearer ([A-Za-z0-9_-]{43})$/.exec(header);
-      if (!match) throw new AccessError("Demo access is required.");
+      if (!match) throw new AccessError("A visitor session is required.");
       prune();
       const session = sessions.get(tokenKey(match[1]));
-      if (!session) throw new AccessError("Demo session expired. Enter the access code again.");
+      if (!session) throw new AccessError("Visitor session expired. Refresh to start a new session.");
       return session;
     },
     limit(session, path) {
@@ -137,6 +140,7 @@ export function createDemoSecurity({
       charge([
         { key: `client:${session.id}:${endpoint}`, limit: perClient },
         { key: `client:${session.id}:${group}`, limit: perClient },
+        { key: `peer:${session.peer}:${group}`, limit: perClient },
         { key: `global:${group}`, limit: global },
       ], HOUR);
     },

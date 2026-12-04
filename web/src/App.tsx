@@ -1,5 +1,5 @@
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent, DragEvent } from "react";
 import ReactMarkdown from "react-markdown";
 import "./App.css";
@@ -135,10 +135,10 @@ type PatchVerification = {
 // -------------------------------------------
 
 function App() {
-  const [authRequired, setAuthRequired] = useState<boolean | null>(null);
+  const [accessReady, setAccessReady] = useState(false);
   const [sessionToken, setSessionToken] = useState("");
-  const [demoCode, setDemoCode] = useState("");
-  const [authBusy, setAuthBusy] = useState(false);
+  const connectionInFlight = useRef(false);
+  const [connecting, setConnecting] = useState(false);
   const [accessError, setAccessError] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [sourceMode, setSourceMode] = useState<"zip" | "github">("zip");
@@ -189,45 +189,44 @@ function App() {
   useEffect(() => { void checkAccess(); }, []);
 
   async function checkAccess() {
+    if (connectionInFlight.current) return;
+    connectionInFlight.current = true;
+    setConnecting(true);
     setAccessError("");
+    setError("");
     try {
       const response = await fetch(`${API_URL}/api/access`);
       const data = await response.json();
-      if (!response.ok || typeof data.authRequired !== "boolean") throw new Error();
-      setAuthRequired(data.authRequired);
-    } catch {
-      setAuthRequired(null);
-      setAccessError("The scanner is unavailable. Retry when the demo server is ready.");
-    }
-  }
-
-  async function startDemoSession() {
-    if (!demoCode || authBusy) return;
-    setAuthBusy(true);
-    setAccessError("");
-    try {
-      const response = await fetch(`${API_URL}/api/session`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code: demoCode }),
-      });
-      const data = await response.json();
-      if (!response.ok || typeof data.token !== "string") {
-        throw new Error(data.error || "Demo access failed.");
+      if (!response.ok || typeof data.sessionRequired !== "boolean" ||
+          typeof data.authRequired !== "boolean") throw new Error("The scanner is unavailable.");
+      if (data.authRequired) throw new Error("The public demo is not available yet. Retry shortly.");
+      if (data.sessionRequired) {
+        const sessionResponse = await fetch(`${API_URL}/api/session`, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+        });
+        const sessionData = await sessionResponse.json();
+        if (!sessionResponse.ok || typeof sessionData.token !== "string") {
+          throw new Error(sessionData.error || "Unable to start a visitor session.");
+        }
+        setSessionToken(sessionData.token);
       }
-      setSessionToken(data.token);
-      setDemoCode("");
+      setAccessReady(true);
     } catch (err) {
-      setAccessError(err instanceof Error ? err.message : "Demo access failed.");
+      setAccessReady(false);
+      setAccessError(err instanceof Error ? err.message : "The scanner is unavailable. Retry shortly.");
     } finally {
-      setAuthBusy(false);
+      connectionInFlight.current = false;
+      setConnecting(false);
     }
   }
 
   async function apiFetch(url: string, options: RequestInit) {
     const response = await fetch(url, options);
-    if (response.status === 401 && authRequired) {
+    if (response.status === 401) {
+      resetReports();
       setSessionToken("");
-      setAccessError("Demo session expired. Enter the access code again.");
+      setAccessReady(false);
+      setAccessError("Visitor session expired. Start a new session to continue.");
     }
     return response;
   }
@@ -628,28 +627,19 @@ function App() {
   // 5. USER INTERFACE
   // -------------------------------------------
 
-  if (authRequired === null || (authRequired && !sessionToken)) {
+  if (!accessReady) {
     return <main className="app access-page">
       <header className="navbar"><div className="brand"><FlowMark />
         <span>FlowRescue<span className="accent"> AI</span></span></div>
-        <span className="nav-tag"><span className="status-dot" /> Controlled demo</span></header>
-      <section className="access-card" aria-label="Controlled demo access">
-        <span className="section-kicker">PRIVATE WORKSPACE · HUMAN CONTROLLED</span>
-        <h1>{authRequired === null ? "Connecting to your security workspace" : "Welcome to FlowRescue AI"}</h1>
-        <p>{authRequired === null
-          ? "The scanner may need a moment to start on the demo host."
-          : "From vulnerable code to a reviewed repair. Enter the shared demo code to open a temporary, private review session."}</p>
+        <span className="nav-tag"><span className="status-dot" /> Public demo</span></header>
+      <section className="access-card" aria-label="Connecting to public demo">
+        <span className="section-kicker">PRIVATE VISITOR SESSION · HUMAN CONTROLLED</span>
+        <h1>Connecting to your security workspace</h1>
+        <p>The scanner may need a moment to start on the demo host. Your review session is private and temporary.</p>
         {accessError && <div className="alert error-alert" role="alert"><strong>Connection needs attention</strong><span>{accessError}</span></div>}
-        {authRequired === null ?
-          <button type="button" className="primary-button" onClick={checkAccess}>Retry connection <span aria-hidden="true">↗</span></button>
-          : <form onSubmit={(event) => { event.preventDefault(); void startDemoSession(); }}>
-            <label htmlFor="demo-code">Demo access code</label>
-            <input id="demo-code" type="password" autoComplete="off" value={demoCode}
-              onChange={(event) => setDemoCode(event.target.value)} maxLength={128} />
-            <button type="submit" className="primary-button" disabled={authBusy || !demoCode}>
-              {authBusy ? <><span className="button-spinner" /> Checking access...</> : <>Enter workspace <span aria-hidden="true">↗</span></>}
-            </button>
-          </form>}
+        <button type="button" className="primary-button" disabled={connecting} onClick={() => void checkAccess()}>
+          {connecting ? "Connecting..." : accessError ? "Retry connection" : "Connect to demo"} <span aria-hidden="true">↗</span>
+        </button>
         <p className="access-footnote">Scanning is read only. AI proposals require your approval before isolated verification.</p>
       </section>
     </main>;
@@ -662,7 +652,7 @@ function App() {
           <FlowMark />
           <span>FlowRescue<span className="accent"> AI</span></span>
         </div>
-        <span className="nav-tag"><span className="status-dot" /> Controlled demo <span className="nav-divider" /> Read-only analysis</span>
+        <span className="nav-tag"><span className="status-dot" /> Public demo <span className="nav-divider" /> Read-only analysis</span>
       </header>
 
       <section className="hero">
